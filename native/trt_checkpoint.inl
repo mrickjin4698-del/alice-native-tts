@@ -1,6 +1,56 @@
 // Included by trt_gpt.cpp so the checkpoint engines share its CUDA buffers,
 // error handling and persistent GPT runner.
 
+bool checkpoint_flag_enabled(char const* variable) {
+  auto const* value = std::getenv(variable);
+  return value && std::strcmp(value, "1") == 0;
+}
+
+class CheckpointTrace {
+ public:
+  CheckpointTrace(char const* kind, char const* stage, bool enabled)
+      : kind_(kind), stage_(stage), enabled_(enabled) {}
+
+  ~CheckpointTrace() {
+    if (phase_ && std::uncaught_exceptions() == 0) end();
+  }
+
+  void begin(char const* phase) {
+    if (!enabled_) return;
+    end();
+    phase_ = phase;
+    std::fprintf(stderr, "[alice-tts trt] %s stage=%s phase=%s event=begin\n",
+                 kind_, stage_, phase_);
+    std::fflush(stderr);
+    start_ = std::chrono::steady_clock::now();
+  }
+
+  void shape(char const* input, Dims const& dims) {
+    if (!enabled_) return;
+    std::fprintf(stderr, "[alice-tts trt] %s stage=%s input=%s dims=", kind_, stage_, input);
+    for (int32_t i = 0; i < dims.nbDims; ++i) {
+      std::fprintf(stderr, "%s%lld", i ? "x" : "", static_cast<long long>(dims.d[i]));
+    }
+    std::fprintf(stderr, "\n");
+  }
+
+  void end() {
+    if (!phase_) return;
+    auto const elapsed = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - start_).count();
+    std::fprintf(stderr, "[alice-tts trt] %s stage=%s phase=%s event=end elapsed_ms=%.3f\n",
+                 kind_, stage_, phase_, elapsed);
+    phase_ = nullptr;
+  }
+
+ private:
+  char const* kind_;
+  char const* stage_;
+  bool enabled_;
+  char const* phase_{nullptr};
+  std::chrono::steady_clock::time_point start_{};
+};
+
 struct Range {
   int64_t min, opt, max;
 };
@@ -26,6 +76,8 @@ EngineContext build_checkpoint_engine(AliceTrtModel const& model) {
   if (!model.stage || (!model.path && (!model.onnx || model.onnx_size == 0))) {
     fail("missing TensorRT checkpoint graph");
   }
+  CheckpointTrace trace("init", model.stage, checkpoint_flag_enabled("ALICE_NATIVE_TTS_LOAD_TRACE"));
+  trace.begin("builder");
   check_cuda(cudaSetDevice(0), "cudaSetDevice");
   std::string const stage(model.stage);
   std::unique_ptr<IBuilder> builder(createInferBuilder(g_logger));
@@ -36,9 +88,14 @@ EngineContext build_checkpoint_engine(AliceTrtModel const& model) {
   if (!config) fail("TensorRT builder config creation failed");
   config->setMemoryPoolLimit(MemoryPoolType::kWORKSPACE, 2ULL * 1024 * 1024 * 1024);
   config->clearFlag(BuilderFlag::kTF32);
-  config->setBuilderOptimizationLevel(1);
+  config->setBuilderOptimizationLevel(model.optimization_level);
   config->setMaxAuxStreams(0);
+  if (checkpoint_flag_enabled("ALICE_NATIVE_TTS_LOAD_TRACE")) {
+    std::fprintf(stderr, "[alice-tts trt] builder stage=%s level=%d\n",
+                 model.stage, model.optimization_level);
+  }
 
+  trace.begin("parse");
   std::unique_ptr<nvonnxparser::IParser> parser(nvonnxparser::createParser(*network, g_logger));
   if (!parser) fail("TensorRT ONNX parser creation failed");
   bool parsed;
@@ -58,6 +115,7 @@ EngineContext build_checkpoint_engine(AliceTrtModel const& model) {
   }
   if (!parsed) fail("TensorRT could not parse " + stage + parser_errors(*parser));
 
+  trace.begin("profile");
   bool dynamic = false;
   auto* profile = builder->createOptimizationProfile();
   if (!profile) fail("TensorRT optimization profile creation failed");
@@ -91,15 +149,19 @@ EngineContext build_checkpoint_engine(AliceTrtModel const& model) {
 
   // The plan contains weights. Keep it in memory until deserialization.
   std::fprintf(stderr, "[alice-tts] building TensorRT stage %s in memory\n", model.stage);
+  trace.begin("build");
   std::unique_ptr<IHostMemory> plan(builder->buildSerializedNetwork(*network, *config));
   if (!plan) fail("TensorRT could not build the engine for " + stage);
+  trace.begin("deserialize");
   EngineContext result;
   result.runtime.reset(createInferRuntime(g_logger));
   if (!result.runtime) fail("TensorRT runtime creation failed");
   result.engine.reset(result.runtime->deserializeCudaEngine(plan->data(), plan->size()));
   if (!result.engine) fail("TensorRT could not deserialize " + stage);
+  trace.begin("context");
   result.context.reset(result.engine->createExecutionContext());
   if (!result.context) fail("TensorRT could not create the context for " + stage);
+  trace.begin("release_builder");
   return result;
 }
 
@@ -156,7 +218,9 @@ struct CheckpointPort final : IOutputAllocator {
 
 class CheckpointRunner {
  public:
-  explicit CheckpointRunner(AliceTrtModel const& model) : graph_(build_checkpoint_engine(model)) {
+  explicit CheckpointRunner(AliceTrtModel const& model)
+      : graph_(build_checkpoint_engine(model)), stage_(model.stage),
+        trace_first_(checkpoint_flag_enabled("ALICE_NATIVE_TTS_TRT_TRACE_STAGES")) {
     auto& engine = *graph_.engine;
     for (int32_t i = 0; i < engine.getNbIOTensors(); ++i) {
       auto const* name = engine.getIOTensorName(i);
@@ -178,7 +242,8 @@ class CheckpointRunner {
     check_cuda(cudaSetDevice(0), "cudaSetDevice");
     auto const stream = stream_.get();
     try {
-      execute(input, input_count, output, output_count);
+      CheckpointTrace trace("run", stage_.c_str(), std::exchange(trace_first_, false));
+      execute(input, input_count, output, output_count, trace);
     } catch (...) {
       cudaStreamSynchronize(stream);
       throw;
@@ -195,7 +260,8 @@ class CheckpointRunner {
   }
 
   void execute(AliceTrtTensor const* input, size_t input_count,
-               AliceTrtTensor* output, size_t output_count) {
+               AliceTrtTensor* output, size_t output_count, CheckpointTrace& trace) {
+    trace.begin("bind");
     auto& context = *graph_.context;
     auto const stream = stream_.get();
     for (size_t i = 0; i < input_count; ++i) {
@@ -208,6 +274,7 @@ class CheckpointRunner {
       Dims dims{};
       dims.nbDims = static_cast<int32_t>(tensor.rank);
       std::copy_n(tensor.shape, tensor.rank, dims.d);
+      trace.shape(tensor.name, dims);
       if (checkpoint_tensor_bytes(dims, port.type) != tensor.bytes) {
         fail("invalid TensorRT input size for " + port.name);
       }
@@ -225,6 +292,7 @@ class CheckpointRunner {
         set_address(context, tensor.name, port.device.get());
       }
     }
+    trace.begin("shapes");
     char const* missing = nullptr;
     auto const unresolved = context.inferShapes(1, &missing);
     if (unresolved != 0) {
@@ -250,7 +318,9 @@ class CheckpointRunner {
       check_trt(context.setOutputAllocator(name, dynamic ? &port : nullptr), "setOutputAllocator");
       set_address(context, name, port.device.get());
     }
+    trace.begin("enqueue");
     check_trt(context.enqueueV3(stream), "checkpoint enqueueV3");
+    trace.begin("output");
     if (dynamic_outputs) check_cuda(cudaStreamSynchronize(stream), "resolve TensorRT output shapes");
     for (size_t i = 0; i < output_count; ++i) {
       auto& tensor = output[i];
@@ -269,9 +339,12 @@ class CheckpointRunner {
       std::copy_n(port.shape.d, tensor.rank, tensor.shape);
     }
     check_cuda(cudaStreamSynchronize(stream), "synchronize TensorRT checkpoint graph");
+    trace.end();
   }
 
   EngineContext graph_;
   CudaStream stream_;
   std::vector<std::unique_ptr<CheckpointPort>> inputs_, outputs_;
+  std::string stage_;
+  bool trace_first_;
 };

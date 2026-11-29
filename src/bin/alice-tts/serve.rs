@@ -681,7 +681,12 @@ async fn legacy_stream(
     }
 }
 
-fn run_job(session: &mut Session, mut job: Job, stopping: &AtomicBool) {
+fn run_job(session: &mut Session, mut job: Job, stopping: &AtomicBool, trace: bool) {
+    let started = trace.then(std::time::Instant::now);
+    let mut first_pcm = started;
+    if trace {
+        eprintln!("[alice-tts http] first_request event=begin");
+    }
     let cancelled = || job.cancelled.is_cancelled() || stopping.load(Ordering::Relaxed);
     let mut synthesize = |text: &str, expression: Option<&Expression>| {
         let (profile, intensity) = expression
@@ -694,6 +699,10 @@ fn run_job(session: &mut Session, mut job: Job, stopping: &AtomicBool) {
             intensity,
             &cancelled,
             |pcm| {
+                if let Some(started) = first_pcm.take() {
+                    eprintln!("[alice-tts http] first_request event=first_pcm elapsed_ms={:.3} samples={}",
+                        started.elapsed().as_secs_f64() * 1000.0, pcm.len());
+                }
                 job.audio
                     .blocking_send(Output::Audio(pcm.to_vec()))
                     .map_err(|_| SessionError::Cancelled)
@@ -722,6 +731,14 @@ fn run_job(session: &mut Session, mut job: Job, stopping: &AtomicBool) {
             Ok(samples)
         })(),
     };
+    if let Some(started) = started {
+        eprintln!(
+            "[alice-tts http] first_request event=end elapsed_ms={:.3} samples={} ok={}",
+            started.elapsed().as_secs_f64() * 1000.0,
+            result.as_ref().copied().unwrap_or(0),
+            result.is_ok()
+        );
+    }
     let _ = job.done.send(result);
 }
 
@@ -886,11 +903,13 @@ pub(super) fn run(
             if ready.send(result).is_err() || !loaded {
                 return;
             }
+            let mut trace = std::env::var_os("ALICE_NATIVE_TTS_TRT_TRACE_STAGES")
+                .is_some_and(|value| value == "1");
             while let Some(work) = pending.blocking_recv() {
                 match work {
                     Work::Synthesis(job) => {
                         if let Some(session) = &mut session {
-                            run_job(session, job, &loader.stopping);
+                            run_job(session, job, &loader.stopping, std::mem::take(&mut trace));
                         } else {
                             let _ = job.done.send(Err(invalid("no model is available")));
                         }

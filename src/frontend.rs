@@ -240,9 +240,21 @@ impl Frontend {
             frontend_graph_backend("ALICE_NATIVE_TTS_FRONTEND_G2PW_BACKEND", backend)?;
         let bert_backend =
             frontend_graph_backend("ALICE_NATIVE_TTS_FRONTEND_BERT_BACKEND", backend)?;
+        let bert = || TensorSession::shared(dir, "bert", bert_backend, full_trt);
+        let g2pw = || TensorSession::shared(dir, "g2pw", g2pw_backend, full_trt);
+        #[allow(unused_mut)]
+        let mut pair = None;
+        #[cfg(all(feature = "raw-checkpoint", feature = "r2-trt-native"))]
+        if full_trt && crate::native_trt::checkpoint::parallel_build_enabled() {
+            pair = Some(crate::native_trt::checkpoint::build_pair(bert, g2pw)?);
+        }
+        let (bert, g2pw) = match pair {
+            Some(pair) => pair,
+            None => (bert()?, g2pw()?),
+        };
         Ok(Self {
-            bert: TensorSession::shared(dir, "bert", bert_backend, full_trt)?,
-            g2pw: TensorSession::shared(dir, "g2pw", g2pw_backend, full_trt)?,
+            bert,
+            g2pw,
             tokenizer: Tokenizer::from_bytes(include_bytes!("frontend/g2pw_tokenizer.json"))
                 .map_err(|e| invalid(e.to_string()))?,
             mono: serde_json::from_str(include_str!("frontend/dict_mono_chars.json"))?,

@@ -31,6 +31,7 @@ struct ModelBinding {
     onnx_size: usize,
     weights: *const WeightBinding,
     weight_count: usize,
+    optimization_level: i32,
 }
 
 #[repr(C)]
@@ -127,27 +128,70 @@ impl Stage {
     }
 }
 
+pub(crate) fn parallel_build_enabled() -> bool {
+    std::env::var_os("ALICE_NATIVE_TTS_CHECKPOINT_TRT_PARALLEL_BUILD")
+        .is_some_and(|value| value == "1")
+}
+
+// Each build owns a builder, configuration and execution context. Only the
+// compiled graphs cross threads, after both builders have finished.
+pub(crate) fn build_pair<L: Send, R>(
+    left: impl FnOnce() -> Result<L> + Send,
+    right: impl FnOnce() -> Result<R>,
+) -> Result<(L, R)> {
+    std::thread::scope(|scope| {
+        let pending = std::thread::Builder::new().spawn_scoped(scope, left)?;
+        let right = right();
+        let left = pending
+            .join()
+            .map_err(|_| invalid("TensorRT build thread stopped"))?;
+        Ok((left?, right?))
+    })
+}
+
 struct CheckpointModel {
     bytes: &'static [u8],
     parameters: Vec<Initializer>,
     names: Vec<CString>,
     stage: Stage,
+    optimization_level: i32,
 }
 
 impl CheckpointModel {
     fn read(graphs: &mut VoiceGraphs, stage: Stage, cancel: &impl Fn() -> bool) -> Result<Self> {
+        let trace = std::env::var_os("ALICE_NATIVE_TTS_LOAD_TRACE")
+            .filter(|value| value == "1")
+            .map(|_| std::time::Instant::now());
+        if trace.is_some() {
+            eprintln!(
+                "[alice-tts trt] init stage={} phase=weights event=begin",
+                stage.name()
+            );
+        }
         let (bytes, parameters) = graphs.initializers(stage.name(), cancel)?;
+        if let Some(started) = trace {
+            eprintln!(
+                "[alice-tts trt] init stage={} phase=weights event=end elapsed_ms={:.3}",
+                stage.name(),
+                started.elapsed().as_secs_f64() * 1000.0
+            );
+        }
         let names = parameters
             .iter()
             .map(|p| {
                 CString::new(p.name.as_str()).map_err(|_| invalid("invalid ONNX initializer name"))
             })
             .collect::<Result<_>>()?;
+        // TensorRT 11.2 can fault enqueuing the FP32 waveform decoder
+        // when built at level 1. Level 0 excludes dynamic kernel generation.
+        let conservative_decode = matches!(stage, Stage::VitsDecode)
+            && graphs.precision == crate::session::NativePrecision::Fp32;
         Ok(Self {
             bytes,
             parameters,
             names,
             stage,
+            optimization_level: if conservative_decode { 0 } else { 1 },
         })
     }
 
@@ -179,6 +223,7 @@ impl CheckpointModel {
             onnx_size: self.bytes.len(),
             weights: weights.as_ptr(),
             weight_count: weights.len(),
+            optimization_level: self.optimization_level,
         })
     }
 }
@@ -230,6 +275,7 @@ impl Graph {
                 onnx_size: 0,
                 weights: ptr::null(),
                 weight_count: 0,
+                optimization_level: 1,
             },
         )
     }
@@ -241,7 +287,11 @@ impl Graph {
     ) -> Result<Self> {
         let model = CheckpointModel::read(graphs, stage, cancel)?;
         check(cancel)?;
-        model.with_binding(|binding| Self::create(stage, binding))
+        Self::build_checkpoint(&model)
+    }
+
+    fn build_checkpoint(model: &CheckpointModel) -> Result<Self> {
+        model.with_binding(|binding| Self::create(model.stage, binding))
     }
 
     fn create(stage: Stage, model: &ModelBinding) -> Result<Self> {
@@ -388,6 +438,16 @@ pub(crate) struct Vits {
 
 impl Vits {
     pub(crate) fn load(graphs: &mut VoiceGraphs, cancel: &impl Fn() -> bool) -> Result<Self> {
+        if parallel_build_enabled() {
+            let features = CheckpointModel::read(graphs, Stage::VitsFeatures, cancel)?;
+            let decode = CheckpointModel::read(graphs, Stage::VitsDecode, cancel)?;
+            check(cancel)?;
+            let (features, decode) = build_pair(
+                || Graph::build_checkpoint(&features),
+                || Graph::build_checkpoint(&decode),
+            )?;
+            return Ok(Self { features, decode });
+        }
         Ok(Self {
             features: Graph::checkpoint(graphs, Stage::VitsFeatures, cancel)?,
             decode: Graph::checkpoint(graphs, Stage::VitsDecode, cancel)?,

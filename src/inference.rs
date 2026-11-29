@@ -39,15 +39,15 @@ const R1_9_MAX_VOICE_ONSET_MS: usize = 160;
 const R1_9_MIN_COMMIT_MS: usize = 64;
 const R1_9_MAX_COMMIT_MS: usize = 240;
 
-#[cfg(feature = "r2-0-first-audible")]
-struct LoadTrace {
+#[cfg(any(feature = "r2-0-first-audible", feature = "r2-trt-native"))]
+pub(crate) struct LoadTrace {
     name: &'static str,
     started: Option<Instant>,
 }
 
-#[cfg(feature = "r2-0-first-audible")]
+#[cfg(any(feature = "r2-0-first-audible", feature = "r2-trt-native"))]
 impl LoadTrace {
-    fn begin(name: &'static str) -> Self {
+    pub(crate) fn begin(name: &'static str) -> Self {
         let enabled = std::env::var("ALICE_NATIVE_TTS_LOAD_TRACE").ok().as_deref() == Some("1");
         if enabled {
             eprintln!("[alice-native-tts load] BEGIN {name}");
@@ -59,7 +59,7 @@ impl LoadTrace {
     }
 }
 
-#[cfg(feature = "r2-0-first-audible")]
+#[cfg(any(feature = "r2-0-first-audible", feature = "r2-trt-native"))]
 impl Drop for LoadTrace {
     fn drop(&mut self) {
         if let Some(started) = self.started {
@@ -72,13 +72,13 @@ impl Drop for LoadTrace {
     }
 }
 
-#[cfg(not(feature = "r2-0-first-audible"))]
-struct LoadTrace;
+#[cfg(not(any(feature = "r2-0-first-audible", feature = "r2-trt-native")))]
+pub(crate) struct LoadTrace;
 
-#[cfg(not(feature = "r2-0-first-audible"))]
+#[cfg(not(any(feature = "r2-0-first-audible", feature = "r2-trt-native")))]
 impl LoadTrace {
     #[inline(always)]
-    fn begin(_name: &'static str) -> Self {
+    pub(crate) fn begin(_name: &'static str) -> Self {
         Self
     }
 }
@@ -1185,6 +1185,40 @@ struct ReferenceSessions {
 }
 
 impl ReferenceSessions {
+    fn load(
+        dir: &Path,
+        voice: &mut VoiceSource,
+        full_trt: bool,
+        cancel: &impl Fn() -> bool,
+    ) -> Result<Self> {
+        let ssl = || TensorSession::shared(dir, "ssl", Backend::Cpu, full_trt);
+        let vq = || voice.open_acoustic(dir, "vq_encoder", Backend::Cpu, full_trt, cancel);
+        let spectrogram = || TensorSession::shared(dir, "spectrogram", Backend::Cpu, full_trt);
+        let speaker = || TensorSession::shared(dir, "sv_embedding", Backend::Cpu, full_trt);
+
+        #[cfg(all(feature = "raw-checkpoint", feature = "r2-trt-native"))]
+        if full_trt && crate::native_trt::checkpoint::parallel_build_enabled() {
+            use crate::native_trt::checkpoint::build_pair;
+            let (ssl, vq) = build_pair(ssl, vq)?;
+            check(cancel)?;
+            let (spectrogram, speaker) = build_pair(spectrogram, speaker)?;
+            return Ok(Self {
+                ssl,
+                vq,
+                spectrogram,
+                speaker,
+            });
+        }
+
+        let mut vq = vq;
+        Ok(Self {
+            ssl: ssl()?,
+            vq: vq()?,
+            spectrogram: spectrogram()?,
+            speaker: speaker()?,
+        })
+    }
+
     fn prepare(
         &mut self,
         frontend: &mut Frontend,
@@ -1458,12 +1492,7 @@ impl NativeTts {
         drop(_trace);
         check(cancel)?;
         let trace = LoadTrace::begin("reference_cpu_session_load");
-        let mut reference_sessions = ReferenceSessions {
-            ssl: TensorSession::shared(dir, "ssl", Backend::Cpu, full_trt)?,
-            vq: voice.open_acoustic(dir, "vq_encoder", Backend::Cpu, full_trt, cancel)?,
-            spectrogram: TensorSession::shared(dir, "spectrogram", Backend::Cpu, full_trt)?,
-            speaker: TensorSession::shared(dir, "sv_embedding", Backend::Cpu, full_trt)?,
-        };
+        let mut reference_sessions = ReferenceSessions::load(dir, &mut voice, full_trt, cancel)?;
         drop(trace);
         if let Some(phonemizer) = references.phonemizer {
             frontend.set_phonemizer(phonemizer);

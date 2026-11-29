@@ -100,14 +100,18 @@ impl VoiceGraphs {
             ));
         }
         check(cancel)?;
+        let trace = crate::inference::LoadTrace::begin("checkpoint_gpt_index");
         let gpt = Weights::open(gpt, Component::Gpt)?;
+        drop(trace);
         check(cancel)?;
         let component = if family == ModelFamily::V2ProPlus {
             Component::SovitsPlus
         } else {
             Component::Sovits
         };
+        let trace = crate::inference::LoadTrace::begin("checkpoint_sovits_index");
         let sovits = Weights::open(sovits, component)?;
+        drop(trace);
         Ok(Self {
             gpt,
             sovits,

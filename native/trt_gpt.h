@@ -61,6 +61,7 @@ struct AliceTrtModel {
   size_t onnx_size;
   const AliceTrtInitializer* weights;
   size_t weight_count;
+  int32_t optimization_level;
 };
 
 struct AliceTrtTensor {

@@ -4,7 +4,7 @@
 
 | 能力 | Alice 实验分支 | 仍有差距 |
 | --- | --- | --- |
-| v2ProPlus | Rust 读取原始 `.ckpt` 和 `.pth`。Windows CPU 和 CUDA 通过实际出音测试。FP32 默认，CUDA FP16 可选 | 现已加入 [全阶段 TensorRT](native-v2proplus-tensorrt.md)。内存构建引擎仍需等待，延迟对照见新报告 |
+| v2ProPlus | Rust 读取原始 `.ckpt` 和 `.pth`。Windows CPU 和 CUDA 通过实际出音测试。FP32 默认，CUDA FP16 可选 | 已加入全阶段 TensorRT 和可选的并行构建。初次构建内存引擎仍占主要耗时。[冷启动复测](native-v2proplus-tensorrt.md#冷启动与首请求诊断) |
 | V5 | Turbo 和 Dev 使用 ABI-2。Turbo 的 TensorRT 首窗和 ORT CUDA 均通过 HTTP 端到端测试 | 整段预取已降低 Dev 的估算断流，低延迟首窗的稳定性与 32 步去噪仍有差距 |
 | 五种语言 | 普通话、英语和粤语可由 Rust 分词。日语可选 Rust 前端和 NAIST-JDIC。原始 checkpoint 支持粤语、日语、韩语参考转写。韩语由本机 GPT-SoVITS 分词，Rust 运行推理 | 韩语的纯 Rust 分词 |
 | HTTP、增量合成与集成 | OpenAI 风格 WAV/PCM，GPT-SoVITS 风格 `/tts` GET/POST。WebSocket 可按标点自动提交或手动刷新。Python 同步和异步客户端支持参考管理和表达强度 | 第三方接口的采样参数、语速和额外分块策略 |
@@ -50,7 +50,7 @@ Turbo 整段 P50 下降 20.6%，首包 P50 增加 46.11 ms。Dev 整段 P50 下�
 
 ## v2ProPlus TensorRT 冷启动复核
 
-Windows RTX 5070 Ti 使用同一组原始权重、参考和短句。FP32 构建级别 0 从进程启动到 HTTP 就绪耗时 126.40 秒。级别 1 的复测为 130.28 秒，首包和整段 P50 分别为 95.83 ms 和 396.93 ms。级别 0 的首包和整段 P50 为 136.49 ms 和 559.34 ms。级别 1 首次测试在就绪后的首个请求遇到连接重置。带阶段日志的复测完成 3 次预热和 15 次测量。实验运行时使用级别 1，冷启动仍需构建内存引擎。
+Windows RTX 5070 Ti 使用同一组原始权重、参考和短句。FP32 构建级别 0 从进程启动到 HTTP 就绪耗时 126.40 秒。级别 1 的复测为 130.28 秒，首包和整段 P50 分别为 95.83 ms 和 396.93 ms。级别 0 的首包和整段 P50 为 136.49 ms 和 559.34 ms。级别 1 首次测试在就绪后的首个请求遇到连接重置。带阶段日志的复测完成 3 次预热和 15 次测量。新一轮复测定位到 FP32 波形解码的原生访问冲突，并记录了每个引擎的构建和释放耗时。[诊断、修复与启动对照](native-v2proplus-tensorrt.md#冷启动与首请求诊断)
 
 ## 表达与语言验证
 

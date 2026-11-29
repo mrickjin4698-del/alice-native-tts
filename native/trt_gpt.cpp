@@ -7,16 +7,21 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <limits>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -398,9 +403,19 @@ class GptRunner {
   }
 
   GptRunner(AliceTrtModel const& encoder, AliceTrtModel const& step) {
-    encoder_ = build_checkpoint_engine(encoder);
-    step_ = build_checkpoint_engine(step);
+    if (checkpoint_flag_enabled("ALICE_NATIVE_TTS_CHECKPOINT_TRT_PARALLEL_BUILD")) {
+      auto pending = std::async(std::launch::async, [&] { return build_checkpoint_engine(encoder); });
+      step_ = build_checkpoint_engine(step);
+      encoder_ = pending.get();
+    } else {
+      encoder_ = build_checkpoint_engine(encoder);
+      step_ = build_checkpoint_engine(step);
+    }
+    CheckpointTrace trace("init", "gpt_runner", checkpoint_flag_enabled("ALICE_NATIVE_TTS_LOAD_TRACE"));
+    trace.begin("buffers");
     initialize();
+    trace.end();
+    trace_encoder_ = trace_step_ = checkpoint_flag_enabled("ALICE_NATIVE_TTS_TRT_TRACE_STAGES");
   }
 
  private:
@@ -431,6 +446,8 @@ class GptRunner {
                    float* topk_values, int64_t* topk_indices,
                    size_t topk_capacity, size_t* topk_count,
                    int64_t* x_length, int64_t* y_length) {
+    CheckpointTrace trace("run", "gpt_encoder", std::exchange(trace_encoder_, false));
+    trace.begin("bind");
     if (!phoneme_ids || !prompt_ids || !bert_features || !topk_values ||
         !topk_indices || !topk_count || !x_length || !y_length) {
       fail("GPT Encoder received a null input or output pointer");
@@ -481,8 +498,10 @@ class GptRunner {
     set_address(*encoder_.context, "y_len", device_y_length_.get());
     set_address(*encoder_.context, "k_cache", cache_key_[0].get());
     set_address(*encoder_.context, "v_cache", cache_value_[0].get());
+    trace.begin("enqueue");
     check_trt(encoder_.context->enqueueV3(stream_->get()),
               "GPT Encoder enqueueV3");
+    trace.begin("output");
     *topk_count = enqueue_sampling_outputs(
         *encoder_.context, *encoder_.engine, device_encoder_values_,
         device_encoder_indices_, topk_capacity, host_encoder_values_,
@@ -502,11 +521,14 @@ class GptRunner {
     *y_length = *static_cast<int64_t*>(host_y_length_.get());
     current_cache_ = 0;
     cache_initialized_ = true;
+    trace.end();
   }
 
   void run_step(int64_t sample, int64_t token_index, float* topk_values,
                 int64_t* topk_indices, size_t topk_capacity,
                 size_t* topk_count) {
+    CheckpointTrace trace("run", "gpt_step", std::exchange(trace_step_, false));
+    trace.begin("bind");
     if (!cache_initialized_) {
       fail("GPT Step was called before the current request's GPT Encoder");
     }
@@ -552,8 +574,10 @@ class GptRunner {
     set_address(*step_.context, "topk_indices", device_step_indices_.get());
     set_address(*step_.context, "k_cache_new", cache_key_[next_cache].get());
     set_address(*step_.context, "v_cache_new", cache_value_[next_cache].get());
+    trace.begin("enqueue");
     check_trt(step_.context->enqueueV3(stream_->get()),
               "GPT Step enqueueV3");
+    trace.begin("output");
     *topk_count = enqueue_sampling_outputs(
         *step_.context, *step_.engine, device_step_values_, device_step_indices_,
         topk_capacity, host_step_values_, host_step_indices_, stream_->get());
@@ -561,6 +585,7 @@ class GptRunner {
     copy_sampling_to_host(*topk_count, topk_values, topk_indices,
                           host_step_values_, host_step_indices_);
     current_cache_ = next_cache;
+    trace.end();
   }
 
   void reset() noexcept {
@@ -569,6 +594,8 @@ class GptRunner {
   }
 
  private:
+  bool trace_encoder_{false};
+  bool trace_step_{false};
   static constexpr size_t kBertWidth = 1024;
   static constexpr size_t kMaxSequence = 512;
 

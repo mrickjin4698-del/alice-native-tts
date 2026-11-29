@@ -48,6 +48,52 @@ RTX 5070 Ti、TensorRT 11.2.1.2、ONNX Runtime 1.30.0。使用官方 v2ProPlus �
 
 到服务就绪包含权重读取、TensorRT 构建（适用时）和服务预热。计时表里的首包、可听与整段均从正式请求开始。这轮短句的五组断流 P95 都为 0 ms。
 
+## 冷启动与首请求诊断
+
+基线使用四个全新进程测试原始 v2ProPlus FP32。每轮都创建新的 CUDA 上下文，Windows 文件缓存自然保留。参考音频、短句“我知道了，接下来交给我。”和种子 1234 与上面的实验相同。启动命令省略 `--warmup-text`，因此首请求包含会话的首次执行。测试前后对照 GPT、SoVITS 和参考 WAV 的 SHA-256。
+
+首次就绪的 P50 为 127.30 秒。十个引擎的 `buildSerializedNetwork` 合计中位数为 102.65 秒。ONNX 解析约 2.76 秒，原始权重张量读取约 0.58 秒，引擎反序列化与创建执行上下文合计约 1.27 秒。
+
+| 引擎 | 构建均值（s） |
+| --- | ---: |
+| 文本 BERT `bert` | 11.31 |
+| 多音字 `g2pw` | 8.50 |
+| 参考 SSL `ssl` | 9.96 |
+| 提示码本 `vq_encoder` | 3.11 |
+| 参考频谱 `spectrogram` | 2.86 |
+| 说话人嵌入 `sv_embedding` | 14.81 |
+| GPT 编码 `gpt_encoder` | 12.08 |
+| GPT 解码 `gpt_step` | 9.20 |
+| VITS 特征 `sovits_features` | 13.80 |
+| VITS 波形解码 `sovits_decode` | 16.84 |
+
+基线第 1、3 轮已通过就绪检查，并开始处理首请求。日志显示前端、GPT 和 VITS 特征阶段正常完成，`sovits_decode` 完成绑定与形状推断后，在 `enqueueV3` 内以 Windows `0xc0000005` 退出。客户端因此收到 `WinError 10054`。实验修复只把 FP32 波形解码图的 TensorRT 构建级别调至 0，规避动态内核的生成。该阶段仍由 TensorRT 执行。TensorRT 的计时选择可能让两次构建采用不同的内核。现有日志将故障定位到提交阶段，具体触发的 tactic 仍待确认。 [NVIDIA 构建优化级别](https://docs.nvidia.com/deeplearning/tensorrt/latest/performance/optimization.html#builder-optimization-level)
+
+```powershell
+python tools/benchmark-v2proplus-cold-start.py --executable ./target/release/alice-tts.exe --manifest ./voice-v2proplus.json --starts 4 --followups 3 --output ./output/v2proplus-cold-starts
+```
+
+脚本为每次运行保存完整 stderr 日志、首个请求的 PCM WAV、就绪时间、退出码和阶段耗时。`ALICE_NATIVE_TTS_LOAD_TRACE=1` 记录初始化，`ALICE_NATIVE_TTS_TRT_TRACE_STAGES=1` 记录各阶段的首次调用与首个 HTTP 合成请求。
+
+可选的两路构建让两个独立引擎同时编译。单个构建仍有独立的上下文和配置。实验另对照了算子计时缓存，文件合计约 22 KB。两路构建单独运行时已达到与缓存原型相近的就绪时间。运行时的加速配置采用两路构建，引擎在内存中构建。 [NVIDIA 并行构建说明](https://docs.nvidia.com/deeplearning/tensorrt/latest/architecture/how-trt-works.html#threading)
+
+```powershell
+$env:ALICE_NATIVE_TTS_CHECKPOINT_TRT_PARALLEL_BUILD = '1'
+alice-tts serve ./voice-v2proplus.json --device tensor_rt_native
+```
+
+修复版的串行日志还记录到，释放十个构建器及相关临时对象合计约 19.89 秒。以下每轮均使用原始 checkpoint 和默认 FP32。就绪时间包含所有启动，音频延迟基于完成首请求的轮次。
+
+| 配置 | 冷启动次数 | 首请求重置 | 就绪 P50 / P95（s） | 首包 P50 / P95（ms） | 整段 P50 / P95（ms） |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 原构建配置 | 4 | 2 | 127.30 / 129.24 | 166.02 / 170.16 | 503.49 / 517.81 |
+| 修复后默认串行 | 3 | 0 | 129.03 / 130.56 | 165.73 / 167.27 | 460.91 / 491.45 |
+| 并行与计时缓存原型，首次构建 | 1 | 0 | 107.43 | 176.97 | 513.61 |
+| 并行与计时缓存原型，复用计时 | 4 | 0 | 103.41 / 106.24 | 162.61 / 173.10 | 492.33 / 504.73 |
+| 修复后两路构建 | 3 | 0 | 102.90 / 103.28 | 161.05 / 197.65 | 485.03 / 564.99 |
+
+两路构建组包含一次关闭缓存的控制试验与最终实现的两次复测。和基线相比，就绪 P50 缩短 24.40 秒，首包与整段的 P95 在这组小样本中上升。已验证的首请求 WAV 均为 124,820 个样本。相对基线第 2 轮，修复版各样本的最大波形相对 L2 小于 0.005%。
+
 ## 音频对照
 
 从各组首个正式请求保存 32 kHz PCM16。五段都无满幅采样，用本机 Whisper small 转写得到同一句普通话。
