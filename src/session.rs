@@ -164,6 +164,25 @@ struct CheckpointManifest {
 pub(crate) struct ReferenceProfile {
     pub(crate) audio: PathBuf,
     pub(crate) text: String,
+    #[serde(default = "automatic_language")]
+    pub(crate) language: String,
+}
+
+pub const MAX_REFERENCE_PROFILES: usize = 8;
+pub const MAX_REFERENCE_WAV_BYTES: usize = crate::audio::MAX_REFERENCE_WAV_BYTES;
+
+pub fn valid_reference_id(id: &str) -> bool {
+    !id.is_empty()
+        && id != "default"
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
+#[cfg(feature = "raw-checkpoint")]
+fn valid_reference_language(language: &str) -> bool {
+    matches!(language, "auto" | "zh" | "en" | "ja" | "ko" | "yue")
 }
 
 #[derive(Deserialize)]
@@ -173,6 +192,17 @@ struct ManifestFamily {
 
 fn automatic_language() -> String {
     "auto".into()
+}
+
+fn native_languages() -> Vec<String> {
+    let mut languages: Vec<_> = ["auto", "zh", "en", "yue"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    if crate::frontend::native_japanese_enabled() {
+        languages.push("ja".into());
+    }
+    languages
 }
 
 fn existing_file(path: PathBuf, name: &str) -> SessionResult<PathBuf> {
@@ -224,7 +254,7 @@ impl Model {
                     runtime: Runtime::NativeOnnx,
                     streaming: Streaming::TextFragments,
                     sample_rate: Some(pack.sample_rate),
-                    languages: vec![automatic_language()],
+                    languages: native_languages(),
                 };
                 return Ok(Self {
                     source: ModelSource::Diffusion(path, Box::new(pack)),
@@ -246,7 +276,7 @@ impl Model {
                     runtime: Runtime::NativeOnnx,
                     streaming,
                     sample_rate: Some(pack.sample_rate),
-                    languages: vec![automatic_language()],
+                    languages: native_languages(),
                 },
             });
         }
@@ -310,23 +340,17 @@ impl Model {
                 if manifest.bert.is_some() || manifest.hubert.is_some() {
                     return Err(invalid("native_assets supplies the BERT and HuBERT assets"));
                 }
-                if !matches!(manifest.reference_language.as_str(), "zh" | "en" | "auto")
-                    || !matches!(manifest.default_language.as_str(), "zh" | "en" | "auto")
+                if !valid_reference_language(&manifest.reference_language)
+                    || !valid_reference_language(&manifest.default_language)
                 {
-                    return Err(invalid(
-                        "direct checkpoint inference supports Mandarin and English",
-                    ));
+                    return Err(invalid("unsupported checkpoint language"));
                 }
-                if manifest.reference_profiles.len() > 8 {
+                if manifest.reference_profiles.len() > MAX_REFERENCE_PROFILES {
                     return Err(invalid("at most eight reference profiles are supported"));
                 }
                 for (id, profile) in &mut manifest.reference_profiles {
-                    if id.is_empty()
-                        || id == "default"
-                        || id.len() > 64
-                        || !id
-                            .bytes()
-                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+                    if !valid_reference_id(id)
+                        || !valid_reference_language(&profile.language)
                         || profile.text.trim().is_empty()
                     {
                         return Err(invalid(format!("invalid reference profile {id}")));
@@ -342,7 +366,7 @@ impl Model {
                         runtime: Runtime::NativeCheckpoint,
                         streaming: Streaming::SemanticTokens,
                         sample_rate: Some(32_000),
-                        languages: vec![automatic_language()],
+                        languages: native_languages(),
                     },
                     source: ModelSource::NativeCheckpoint(assets, Box::new(manifest)),
                 });
@@ -408,6 +432,7 @@ impl Engine {
 pub struct Session {
     engine: Engine,
     info: ModelInfo,
+    default_language: Option<String>,
 }
 
 impl Session {
@@ -416,8 +441,27 @@ impl Session {
         options: &SessionOptions,
         cancelled: &impl Fn() -> bool,
     ) -> SessionResult<Self> {
+        Self::load_with_reference_management(model, options, false, cancelled)
+    }
+
+    /// Keep the conditioning graphs of a direct checkpoint available for reference uploads.
+    pub fn load_with_reference_management(
+        model: Model,
+        options: &SessionOptions,
+        reference_management: bool,
+        cancelled: &impl Fn() -> bool,
+    ) -> SessionResult<Self> {
         check(cancelled)?;
         let mut info = model.info;
+        let default_language = match &model.source {
+            #[cfg(feature = "raw-checkpoint")]
+            ModelSource::NativeCheckpoint(_, manifest) => Some(manifest.default_language.clone()),
+            _ => None,
+        };
+        let multilingual =
+            std::env::var("ALICE_NATIVE_TTS_MULTILINGUAL_FRONTEND").as_deref() == Ok("1");
+        #[cfg(not(feature = "raw-checkpoint"))]
+        let _ = reference_management;
         let mut engine = match model.source {
             ModelSource::Native(model_dir) => {
                 let config = Config {
@@ -456,6 +500,8 @@ impl Session {
                     sovits,
                     reference_audio,
                     reference_text,
+                    reference_language,
+                    default_language,
                     native_precision,
                     reference_profiles,
                     ..
@@ -475,6 +521,26 @@ impl Session {
                     backend: native_backend(options.device)?,
                     streaming: true,
                 };
+                if !multilingual
+                    && std::iter::once(reference_language.as_str())
+                        .chain(std::iter::once(default_language.as_str()))
+                        .chain(
+                            reference_profiles
+                                .values()
+                                .map(|profile| profile.language.as_str()),
+                        )
+                        .any(|language| {
+                            language == "ko"
+                                || (language == "ja" && !crate::frontend::native_japanese_enabled())
+                        })
+                {
+                    return Err(invalid(
+                        "configure the Japanese dictionary or enable the multilingual frontend for ja and ko transcripts",
+                    ));
+                }
+                let phonemizer = multilingual
+                    .then(|| phonemizer::Phonemizer::load(options, cancelled))
+                    .transpose()?;
                 Engine::Native(Box::new(
                     NativeTts::load_checkpoint(
                         &config,
@@ -482,7 +548,12 @@ impl Session {
                         &sovits,
                         info.family,
                         precision,
-                        &reference_profiles,
+                        crate::inference::ReferenceOptions {
+                            language: Some(&reference_language),
+                            profiles: &reference_profiles,
+                            phonemizer,
+                            online: reference_management,
+                        },
                         cancelled,
                     )
                     .map_err(native_error)?,
@@ -498,9 +569,11 @@ impl Session {
                 Engine::Drama3(Box::new(manifest.load(options, cancelled)?))
             }
         };
-        if std::env::var("ALICE_NATIVE_TTS_MULTILINGUAL_FRONTEND").as_deref() == Ok("1") {
+        if multilingual {
             if let Some(frontend) = engine.frontend() {
-                frontend.set_phonemizer(phonemizer::Phonemizer::load(options, cancelled)?);
+                if !frontend.has_phonemizer() {
+                    frontend.set_phonemizer(phonemizer::Phonemizer::load(options, cancelled)?);
+                }
                 info.languages = phonemizer::LANGUAGES
                     .iter()
                     .map(|language| language.to_string())
@@ -511,7 +584,11 @@ impl Session {
             info.sample_rate = Some(session.sample_rate());
             info.languages = session.languages().to_vec();
         }
-        Ok(Self { engine, info })
+        Ok(Self {
+            engine,
+            info,
+            default_language,
+        })
     }
 
     pub fn info(&self) -> &ModelInfo {
@@ -533,8 +610,47 @@ impl Session {
     pub fn expressions(&self) -> Vec<String> {
         match &self.engine {
             Engine::Native(native) => native.reference_profiles(),
+            Engine::Diffusion(diffusion) => diffusion.expressions(),
             _ => Vec::new(),
         }
+    }
+
+    pub fn accepts_reference_wav(&self) -> bool {
+        matches!(&self.engine, Engine::Native(native) if native.accepts_reference_wav())
+    }
+
+    pub fn add_reference_wav(
+        &mut self,
+        id: &str,
+        wav: &[u8],
+        text: &str,
+        language: &str,
+        cancelled: &impl Fn() -> bool,
+    ) -> SessionResult<()> {
+        if !valid_reference_id(id) || text.trim().is_empty() || text.chars().count() > 512 {
+            return Err(invalid("invalid reference id or transcript"));
+        }
+        if !self
+            .info
+            .languages
+            .iter()
+            .any(|supported| supported == language)
+        {
+            return Err(invalid("unsupported reference transcript language"));
+        }
+        let Engine::Native(native) = &mut self.engine else {
+            return Err(invalid("this model does not accept WAV references"));
+        };
+        native
+            .add_reference_wav(id, wav, text, language, cancelled)
+            .map_err(native_error)
+    }
+
+    pub fn remove_reference(&mut self, id: &str) -> SessionResult<()> {
+        let Engine::Native(native) = &mut self.engine else {
+            return Err(invalid("this model does not accept WAV references"));
+        };
+        native.remove_reference(id).map_err(native_error)
     }
 
     /// Use a preloaded reference profile for this utterance.
@@ -544,14 +660,32 @@ impl Session {
         language: Option<&str>,
         expression: Option<&str>,
         cancelled: &impl Fn() -> bool,
+        emit: impl FnMut(&[i16]) -> SessionResult<()>,
+    ) -> SessionResult<u64> {
+        self.synthesize_with_strength(text, language, expression, 1.0, cancelled, emit)
+    }
+
+    /// Mix acoustic conditioning for a selected profile at an intensity from 0 to 1.
+    pub fn synthesize_with_strength(
+        &mut self,
+        text: &str,
+        language: Option<&str>,
+        expression: Option<&str>,
+        intensity: f32,
+        cancelled: &impl Fn() -> bool,
         mut emit: impl FnMut(&[i16]) -> SessionResult<()>,
     ) -> SessionResult<u64> {
         check(cancelled)?;
+        if !(0.0..=1.0).contains(&intensity) {
+            return Err(invalid("expression intensity must be between 0 and 1"));
+        }
         if let Engine::Native(native) = &mut self.engine {
             native
-                .select_reference(expression.unwrap_or("default"))
+                .select_reference(expression.unwrap_or("default"), intensity)
                 .map_err(native_error)?;
-        } else if expression.is_some_and(|id| id != "default") {
+        } else if !matches!(&self.engine, Engine::Diffusion(_))
+            && expression.is_some_and(|id| id != "default")
+        {
             return Err(invalid("this model has no reference profiles"));
         }
         if text.trim().is_empty() {
@@ -570,7 +704,7 @@ impl Session {
             }
         }
         if let Some(frontend) = self.engine.frontend() {
-            frontend.set_language(language);
+            frontend.set_language(language.or(self.default_language.as_deref()));
         }
         if let Engine::Python(session) = &mut self.engine {
             return session.synthesize(text, language, cancelled, emit);
@@ -606,7 +740,13 @@ impl Session {
                 .synthesize_streaming(text, &stop, |audio, _| forward(audio))
                 .map(|_| ()),
             Engine::Native(native) => native.synthesize(text, &stop).map(|audio| forward(&audio)),
-            Engine::Diffusion(session) => session.synthesize(text, &stop, forward),
+            Engine::Diffusion(session) => session.synthesize(
+                text,
+                expression.unwrap_or("default"),
+                intensity,
+                &stop,
+                forward,
+            ),
             Engine::Python(_) | Engine::Drama3(_) => unreachable!("PCM synthesis returns above"),
         };
         if let Some(error) = error {

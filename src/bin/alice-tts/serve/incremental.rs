@@ -8,7 +8,7 @@ use axum::extract::{
 };
 use axum::http::StatusCode;
 use axum::response::Response;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -16,6 +16,19 @@ use tokio::time::{sleep_until, timeout, Instant};
 
 const QUEUED_FRAGMENTS: usize = 16;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+// A soft word boundary can shorten each queued fragment by at most half.
+fn manual_buffer_limit(fragment_limit: usize) -> usize {
+    (fragment_limit / 2).max(1) * (QUEUED_FRAGMENTS - 1)
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Boundary {
+    #[default]
+    Clause,
+    Manual,
+}
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -27,6 +40,8 @@ enum Command {
         language: Option<String>,
         request_id: Option<String>,
         expression: Option<Expression>,
+        #[serde(default)]
+        boundary: Boundary,
     },
     Append {
         text: String,
@@ -44,13 +59,34 @@ fn terminal_punctuation(ch: char) -> bool {
 }
 
 impl Pending {
-    fn drain(&mut self, limit: usize, flush: bool) -> Vec<Fragment> {
+    fn push(
+        &mut self,
+        text: &str,
+        limit: usize,
+        boundary: Boundary,
+    ) -> Result<Vec<Fragment>, ApiError> {
+        if matches!(boundary, Boundary::Manual)
+            && self.0.chars().count() + text.chars().count() > manual_buffer_limit(limit)
+        {
+            return Err(ApiError::invalid(
+                "pending text exceeds the manual session limit",
+            ));
+        }
+        self.0.push_str(text);
+        Ok(match boundary {
+            Boundary::Clause => self.drain(limit, false, boundary),
+            Boundary::Manual => Vec::new(),
+        })
+    }
+
+    fn drain(&mut self, limit: usize, flush: bool, boundary: Boundary) -> Vec<Fragment> {
         let mut fragments = Vec::new();
         let mut start = 0;
         while start < self.0.len() {
             let rest = &self.0[start..];
             let mut chars = rest.char_indices().peekable();
             let mut last_space = None;
+            let mut previous = None;
             let mut end = None;
             let mut seen = 0;
             while let Some((index, ch)) = chars.next() {
@@ -59,7 +95,13 @@ impl Pending {
                 if ch.is_whitespace() && seen >= limit / 2 {
                     last_space = Some(after);
                 }
-                if terminal_punctuation(ch)
+                let trailing_number = ch == '.'
+                    && !flush
+                    && chars.peek().is_none()
+                    && previous.is_some_and(|prev: char| prev.is_ascii_digit());
+                if matches!(boundary, Boundary::Clause)
+                    && terminal_punctuation(ch)
+                    && !trailing_number
                     && (ch != '.'
                         || !chars
                             .peek()
@@ -79,6 +121,7 @@ impl Pending {
                     end = Some(boundary);
                     break;
                 }
+                previous = Some(ch);
                 if seen == limit {
                     end = Some(last_space.unwrap_or(after));
                     break;
@@ -136,6 +179,7 @@ async fn session(socket: &mut WebSocket, state: &ServerState) -> Result<Option<V
         language,
         request_id,
         expression,
+        boundary,
     } = start
     else {
         return Err(ApiError::invalid(
@@ -150,11 +194,15 @@ async fn session(socket: &mut WebSocket, state: &ServerState) -> Result<Option<V
         model.as_deref(),
         voice.as_deref(),
         request_id,
-        expression.map(Expression::id),
+        expression,
     )?;
     let limit = synthesis.active.max_text_chars();
     let mut metadata = synthesis.metadata();
     metadata["max_text_chars"] = json!(limit);
+    metadata["boundary"] = json!(boundary);
+    if matches!(boundary, Boundary::Manual) {
+        metadata["max_pending_chars"] = json!(manual_buffer_limit(limit));
+    }
     if !send_json(socket, &metadata).await {
         return Ok(None);
     }
@@ -177,16 +225,15 @@ async fn session(socket: &mut WebSocket, state: &ServerState) -> Result<Option<V
                         let open = sender.as_ref().ok_or_else(|| ApiError::invalid("text input already finished"))?;
                         match command {
                             Command::Append { text } => {
-                                pending.0.push_str(&text);
-                                queue(open, pending.drain(limit, false))?;
+                                queue(open, pending.push(&text, limit, boundary)?)?;
                             }
                             Command::Flush => {
-                                let mut items = pending.drain(limit, true);
+                                let mut items = pending.drain(limit, true, boundary);
                                 items.push(Fragment::Flush);
                                 queue(open, items)?;
                             }
                             Command::Finish => {
-                                queue(open, pending.drain(limit, true))?;
+                                queue(open, pending.drain(limit, true, boundary))?;
                                 sender = None;
                             }
                             Command::Start { .. } => return Err(ApiError::invalid("session already started")),
@@ -240,20 +287,44 @@ mod tests {
     #[test]
     fn incrementally_splits_complete_clauses_and_flushes_tail() {
         let mut pending = Pending("你好".into());
-        assert!(pending.drain(50, false).is_empty());
+        assert!(pending.drain(50, false, Boundary::Clause).is_empty());
         pending.0.push_str("？！今天是 3.14 吗？ Ready");
         assert_eq!(
-            text(pending.drain(50, false)),
+            text(pending.drain(50, false, Boundary::Clause)),
             ["你好？！", "今天是 3.14 吗？"]
         );
-        assert_eq!(text(pending.drain(50, true)), ["Ready"]);
+        assert_eq!(text(pending.drain(50, true, Boundary::Clause)), ["Ready"]);
         assert!(pending.0.is_empty());
+    }
+
+    #[test]
+    fn buffers_manual_clauses_and_decimal_points_at_append_boundaries() {
+        let mut pending = Pending::default();
+        assert!(pending
+            .push("Testing 3.", 50, Boundary::Clause)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            text(pending.push("14 is fine.", 50, Boundary::Clause).unwrap()),
+            ["Testing 3.14 is fine."]
+        );
+        assert!(pending
+            .push("Hello! Then continue.", 50, Boundary::Manual)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            text(pending.drain(50, true, Boundary::Manual)),
+            ["Hello! Then continue."]
+        );
     }
 
     #[test]
     fn bounds_punctuation_free_text_without_splitting_utf8() {
         let mut pending = Pending("一二三四五六七".into());
-        assert_eq!(text(pending.drain(3, false)), ["一二三", "四五六"]);
-        assert_eq!(text(pending.drain(3, true)), ["七"]);
+        assert_eq!(
+            text(pending.drain(3, false, Boundary::Clause)),
+            ["一二三", "四五六"]
+        );
+        assert_eq!(text(pending.drain(3, true, Boundary::Clause)), ["七"]);
     }
 }

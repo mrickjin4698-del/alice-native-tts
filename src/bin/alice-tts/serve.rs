@@ -2,6 +2,8 @@
 mod catalog;
 #[path = "serve/incremental.rs"]
 mod incremental;
+#[path = "serve/references.rs"]
+mod references;
 #[path = "serve/speech.rs"]
 mod speech;
 #[path = "serve/ui.rs"]
@@ -16,9 +18,10 @@ use axum::extract::{
     ws::{close_code, CloseFrame, Message, WebSocket, WebSocketUpgrade},
     DefaultBodyLimit, State,
 };
+use axum::handler::Handler;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use catalog::{Catalog, Selection};
 use serde::{Deserialize, Serialize};
@@ -52,6 +55,7 @@ enum Control {
     Cancel,
 }
 
+#[derive(Debug)]
 struct ApiError {
     status: StatusCode,
     code: &'static str,
@@ -140,21 +144,22 @@ impl Cancellation {
 struct Expression {
     profile: String,
     enabled: Option<bool>,
+    intensity: Option<f32>,
 }
 
 impl Expression {
-    fn id(self) -> String {
+    fn selection(&self) -> (&str, f32) {
         if self.enabled == Some(false) {
-            "default".into()
+            ("default", 1.0)
         } else {
-            self.profile
+            (&self.profile, self.intensity.unwrap_or(1.0))
         }
     }
 }
 
 struct Segment {
     text: String,
-    expression: Option<String>,
+    expression: Option<Expression>,
 }
 
 enum Input {
@@ -176,7 +181,7 @@ enum Output {
 struct Job {
     input: Input,
     language: Option<String>,
-    expression: Option<String>,
+    expression: Option<Expression>,
     cancelled: Arc<Cancellation>,
     audio: mpsc::Sender<Output>,
     done: oneshot::Sender<SessionResult<u64>>,
@@ -185,6 +190,11 @@ struct Job {
 
 enum Work {
     Synthesis(Job),
+    Reference {
+        action: references::Action,
+        done: oneshot::Sender<Result<Option<references::Reference>, ApiError>>,
+        _permit: OwnedSemaphorePermit,
+    },
     Activate {
         selection: Selection,
         done: oneshot::Sender<SessionResult<ActiveModel>>,
@@ -237,6 +247,9 @@ struct ActiveModel {
     device: Device,
     info: ModelInfo,
     expressions: Vec<String>,
+    accepts_reference_wav: bool,
+    #[serde(skip)]
+    references: Vec<references::Reference>,
 }
 
 impl ActiveModel {
@@ -286,7 +299,7 @@ impl ServerState {
         model: Option<&str>,
         voice: Option<&str>,
         request_id: Option<String>,
-        expression: Option<String>,
+        expression: Option<Expression>,
     ) -> Result<Synthesis, ApiError> {
         let permit = Arc::new(self.reserve()?);
         let active = self.active().ok_or_else(ApiError::unavailable)?;
@@ -306,14 +319,24 @@ impl ServerState {
         {
             return Err(ApiError::invalid("language is unsupported by this model"));
         }
-        let validate_expression = |id: Option<&str>| {
-            if id.is_some_and(|id| id != "default" && !active.expressions.iter().any(|p| p == id)) {
-                Err(ApiError::invalid(
-                    "reference profile is unsupported by this model",
-                ))
-            } else {
-                Ok(())
+        let validate_expression = |expression: Option<&Expression>| {
+            if let Some(expression) = expression {
+                if expression
+                    .intensity
+                    .is_some_and(|value| !(0.0..=1.0).contains(&value))
+                {
+                    return Err(ApiError::invalid(
+                        "expression intensity must be between 0 and 1",
+                    ));
+                }
+                let (id, _) = expression.selection();
+                if id != "default" && !active.expressions.iter().any(|profile| profile == id) {
+                    return Err(ApiError::invalid(
+                        "reference profile is unsupported by this model",
+                    ));
+                }
             }
+            Ok(())
         };
         let limit = active.max_text_chars();
         let validate_text = |text: &str| {
@@ -325,13 +348,13 @@ impl ServerState {
                 Ok(())
             }
         };
-        validate_expression(expression.as_deref())?;
+        validate_expression(expression.as_ref())?;
         match &input {
             Input::Text(text) => validate_text(text)?,
             Input::Segments(parts) => {
                 for segment in parts {
                     validate_text(&segment.text)?;
-                    validate_expression(segment.expression.as_deref())?;
+                    validate_expression(segment.expression.as_ref())?;
                 }
             }
             Input::Fragments(_) => {}
@@ -481,9 +504,13 @@ async fn capabilities(State(state): State<ServerState>) -> Json<Value> {
         "speech_session": {
             "url": "/v1/audio/sessions/ws",
             "operations": ["start", "append", "flush", "finish", "cancel"],
+            "boundaries": ["clause", "manual"],
         },
         "model_activation": "/v1/models/activate",
         "expressions": "/v1/expressions",
+        "expression_intensity": [0.0, 1.0],
+        "references": "/v1/references",
+        "gpt_sovits_tts": "/tts",
         "cancellation": "/v1/audio/cancel",
         "max_text_chars": active.as_ref().map(ActiveModel::max_text_chars),
         "active": active,
@@ -656,11 +683,15 @@ async fn legacy_stream(
 
 fn run_job(session: &mut Session, mut job: Job, stopping: &AtomicBool) {
     let cancelled = || job.cancelled.is_cancelled() || stopping.load(Ordering::Relaxed);
-    let mut synthesize = |text: &str, expression: Option<&str>| {
-        session.synthesize_with_expression(
+    let mut synthesize = |text: &str, expression: Option<&Expression>| {
+        let (profile, intensity) = expression
+            .or(job.expression.as_ref())
+            .map_or(("default", 1.0), Expression::selection);
+        session.synthesize_with_strength(
             text,
             job.language.as_deref(),
-            expression.or(job.expression.as_deref()),
+            Some(profile),
+            intensity,
             &cancelled,
             |pcm| {
                 job.audio
@@ -672,7 +703,7 @@ fn run_job(session: &mut Session, mut job: Job, stopping: &AtomicBool) {
     let result = match &mut job.input {
         Input::Text(text) => synthesize(text, None),
         Input::Segments(segments) => segments.iter().try_fold(0, |samples, segment| {
-            Ok(samples + synthesize(&segment.text, segment.expression.as_deref())?)
+            Ok(samples + synthesize(&segment.text, segment.expression.as_ref())?)
         }),
         Input::Fragments(fragments) => (|| {
             let mut samples = 0;
@@ -696,6 +727,7 @@ fn run_job(session: &mut Session, mut job: Job, stopping: &AtomicBool) {
 
 struct Loader {
     catalog: Arc<Catalog>,
+    reference_store: Option<references::Store>,
     options: SessionOptions,
     warmup: Option<String>,
     stopping: Arc<AtomicBool>,
@@ -709,7 +741,26 @@ impl Loader {
             ..self.options.clone()
         };
         let cancelled = || self.stopping.load(Ordering::Relaxed);
-        let mut session = Session::load(model, &options, &cancelled)?;
+        let mut session = Session::load_with_reference_management(
+            model,
+            &options,
+            self.reference_store.is_some(),
+            &cancelled,
+        )?;
+        let accepts_reference_wav = session.accepts_reference_wav();
+        let mut references = Vec::new();
+        if let Some(store) = self
+            .reference_store
+            .as_ref()
+            .filter(|_| accepts_reference_wav)
+        {
+            references = store.load(
+                selection,
+                self.catalog.path(selection),
+                &mut session,
+                &cancelled,
+            )?;
+        }
         if let Some(text) = &self.warmup {
             session.synthesize(text, None, &cancelled, |_| Ok(()))?;
         }
@@ -721,9 +772,40 @@ impl Loader {
                 device,
                 info,
                 expressions,
+                accepts_reference_wav,
+                references,
             },
             session,
         ))
+    }
+
+    fn change_reference(
+        &self,
+        session: &mut Option<Session>,
+        active: &RwLock<Option<ActiveModel>>,
+        action: references::Action,
+    ) -> Result<Option<references::Reference>, ApiError> {
+        let mut current = active
+            .read()
+            .expect("active model lock")
+            .clone()
+            .ok_or_else(ApiError::unavailable)?;
+        let store = self
+            .reference_store
+            .as_ref()
+            .ok_or_else(ApiError::unavailable)?;
+        let session = session.as_mut().ok_or_else(ApiError::unavailable)?;
+        let result = store.change(
+            &current.selection,
+            self.catalog.path(&current.selection),
+            &mut current.references,
+            session,
+            action,
+            &|| self.stopping.load(Ordering::Relaxed),
+        )?;
+        current.expressions = session.expressions();
+        *active.write().expect("active model lock") = Some(current);
+        Ok(result)
     }
 
     fn activate(
@@ -767,6 +849,7 @@ pub(super) fn run(
     use_catalog: bool,
     options: SessionOptions,
     warmup: Option<String>,
+    reference_store: Option<PathBuf>,
     bind: SocketAddr,
 ) -> SessionResult<()> {
     let catalog = Arc::new(if use_catalog {
@@ -786,6 +869,7 @@ pub(super) fn run(
     let worker_active = active.clone();
     let loader = Loader {
         catalog: catalog.clone(),
+        reference_store: reference_store.map(references::Store::open).transpose()?,
         options,
         warmup,
         stopping: stopping.clone(),
@@ -810,6 +894,17 @@ pub(super) fn run(
                         } else {
                             let _ = job.done.send(Err(invalid("no model is available")));
                         }
+                    }
+                    Work::Reference {
+                        action,
+                        done,
+                        _permit,
+                    } => {
+                        let _ = done.send(loader.change_reference(
+                            &mut session,
+                            &worker_active,
+                            action,
+                        ));
                     }
                     Work::Activate {
                         selection,
@@ -843,6 +938,13 @@ pub(super) fn run(
         .route("/v1/models/activate", post(activate))
         .route("/v1/voices", get(voices))
         .route("/v1/expressions", get(expressions))
+        .route(
+            "/v1/references",
+            get(references::list)
+                .post(references::add.layer(DefaultBodyLimit::max(references::MAX_REQUEST_BYTES))),
+        )
+        .route("/v1/references/{id}", delete(references::delete))
+        .route("/tts", get(speech::compat_get).post(speech::compat_post))
         .route("/v1/tts", post(speech::legacy_wav))
         .route("/v1/tts/ws", get(upgrade))
         .route("/v1/audio/speech", post(speech::synthesize))

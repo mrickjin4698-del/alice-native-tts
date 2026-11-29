@@ -1,6 +1,6 @@
 # Alice TTS runtime API
 
-Build the CLI with `--features raw-checkpoint,server` or add `r1-cuda-ep` for ONNX Runtime CUDA.
+Build the CLI with `--features raw-checkpoint,server`. Add `r1-cuda-ep` for ONNX Runtime CUDA or `r2-trt-native-cuda-vits` for native TensorRT.
 
 ```powershell
 alice-tts serve ./voice.json --device cuda --warmup-text "你好。"
@@ -41,6 +41,10 @@ Each voice points to a local pack or checkpoint manifest. Relative paths are res
 | `GET /v1/models` | Catalog model IDs |
 | `GET /v1/voices` | Voice IDs and their models |
 | `GET /v1/expressions` | Active model's extra reference profiles |
+| `GET /v1/references` | List uploaded references and check WAV upload support |
+| `POST /v1/references` | Prepare and save a reference WAV and transcript |
+| `DELETE /v1/references/{id}` | Remove an uploaded reference |
+| `GET` or `POST /tts` | GPT-SoVITS-style WAV or raw PCM request |
 | `POST /v1/models/activate` | Activate the requested model and optional voice |
 | `POST /v1/audio/speech` | Generate complete WAV or stream PCM |
 | `POST /v1/audio/cancel` | Cancel the synthesis for a request ID |
@@ -56,9 +60,19 @@ curl.exe -sS -X POST http://127.0.0.1:8090/v1/audio/speech -H "Content-Type: app
 
 `model` and `voice` default to the active pair. `tts-1` and `tts-1-hd` select the active model. `text` and `voice_profile` are aliases for `input` and `voice`. `language` accepts the values returned by `/health`. Supported `speed` is 1.0.
 
-Use `"stream":true` or `"response_format":"pcm"` for mono signed 16-bit little-endian PCM. The output uses the model's native sample rate, including 32 kHz for v2ProPlus and 48 kHz for V5. Read `X-Sample-Rate` for playback. HTTP reads can split a PCM sample or combine several model chunks. Streaming failures after HTTP headers have been sent end the response with an incomplete body.
+Use `"stream":true` or `"response_format":"pcm"` for mono signed 16-bit little-endian PCM. The output uses the model's native sample rate, including 32 kHz for v2ProPlus and 48 kHz for V5. Read `X-Sample-Rate` for playback. On V5 with ORT CUDA, set `ALICE_NATIVE_TTS_V5_GPT_PREFETCH=1` to overlap text/GPT work with the current PCM fragment even when no early window is configured. HTTP reads can split a PCM sample or combine several model chunks. Streaming failures after HTTP headers have been sent end the response with an incomplete body.
 
 Pass a unique `request_id` if you need to cancel before a response arrives. The response returns the ID in `X-Request-Id`. Post that ID as `{"request_id":"utterance-1"}` to the cancel route. Closing the PCM stream also cancels its work. The original `/healthz`, `/v1/tts` and `/v1/tts/ws` endpoints are available.
+
+## GPT-SoVITS-style requests
+
+```json
+{"text":"我知道了，接下来交给我。","text_lang":"zh","streaming_mode":true,"media_type":"raw","reference_id":"gentle"}
+```
+
+Send the fields as a JSON body with `POST /tts` or as URL query parameters with `GET /tts`. `text_lang` defaults to the active voice's language. `media_type` is `wav` by default and also accepts `raw` for PCM16. Set `streaming_mode` to `true` or `1` to stream as audio arrives. Streaming WAV uses a RIFF header with an unknown sample count. Request a complete WAV for readers that require an exact length in the header.
+
+`reference_id` selects an existing profile. `ref_audio_path` is an alias that takes the same profile ID. Use this route with the active model, its built-in sampler and speed 1.0. [GPT-SoVITS API](https://github.com/RVC-Boss/GPT-SoVITS/blob/main/api_v2.py)
 
 ## Incremental text over WebSocket
 
@@ -73,21 +87,21 @@ Connect to `ws://127.0.0.1:8090/v1/audio/sessions/ws`. Send JSON text messages i
 {"op":"finish"}
 ```
 
-The server's `start` event includes sample rate, channels, format and the request ID. Complete sentences begin synthesis as soon as they arrive. `flush` submits any remaining text and emits `flushed` after the corresponding PCM. `finish` ends input, drains all submitted text and emits `done`. Binary messages carry PCM16. The `samples` counts in `flushed` and `done` are cumulative mono sample counts.
+The server's `start` event includes sample rate, channels, format, the request ID and the boundary policy. The default `"boundary":"clause"` starts synthesis at sentence punctuation or the per-model length limit. Set `"boundary":"manual"` in `start` to buffer all appended text until `flush` or `finish`. The `start` event reports the manual buffer's `max_pending_chars`. `flush` submits any remaining text and emits `flushed` after the corresponding PCM. `finish` ends input, drains all submitted text and emits `done`. Binary messages carry PCM16. The `samples` counts in `flushed` and `done` are cumulative mono sample counts.
 
 `cancel` stops the session and emits `cancelled`. Dropping the socket also releases it. A session expires after 60 seconds without text operations or audio. Keep reading responses while supplying input. The worker buffers up to 16 queued fragments and reports `session_queue_full` if the sender outruns it.
 
 ## Original checkpoints and reference profiles
 
-A direct v2ProPlus manifest uses `"family":"v2ProPlus"`, `gpt`, `sovits` and `native_assets`. The runtime binds the original checkpoint weights to built-in graph templates. FP32 is the default. Set `"native_precision":"fp16"` with CUDA if you want FP16.
+A direct v2ProPlus manifest uses `"family":"v2ProPlus"`, `gpt`, `sovits` and `native_assets`. The runtime binds the original checkpoint weights to built-in graph templates. FP32 is the default. Set `"native_precision":"fp16"` to use FP16 with CUDA or native TensorRT.
 
 An optional `reference_profiles` entry in a native v2Pro or v2ProPlus checkpoint manifest defines up to eight named reference recordings. Include the exact transcript for each reference. Alice prepares the reference data when the voice is loaded.
 
 ```json
 {
   "reference_profiles": {
-    "gentle": {"audio": "references/gentle.wav", "text": "Exact spoken words."},
-    "bright": {"audio": "references/bright.wav", "text": "Exact spoken words."}
+    "gentle": {"audio": "references/gentle.wav", "text": "Exact spoken words.", "language": "en"},
+    "bright": {"audio": "references/bright.wav", "text": "你好，多谢你。", "language": "yue"}
   }
 }
 ```
@@ -104,18 +118,49 @@ Pass `"expression":{"profile":"gentle"}` with text or a WebSocket start message.
 }
 ```
 
-The recorded reference determines the style. The symbolic profile has no numeric intensity setting.
+Set `"intensity":0.35` inside an expression on a request, segment or WebSocket start. The default `1` uses the chosen reference and `0` uses the default reference. Intermediate values keep the chosen reference's discrete semantic prompt and mix its acoustic conditioning with the default reference. Synthesis may change timing and timbre as well as style.
+
+### Upload references while the server runs
+
+```powershell
+alice-tts serve ./voice.json --device cuda --reference-store ./references
+```
+
+Use `POST /v1/references` with `id`, `text`, `language` and `wav_base64`. The WAV must be 3–10 seconds, at most 8 MiB, mono or stereo, and sampled at 8–96 kHz. The ID is case sensitive and can contain letters, digits, hyphens and underscores. Use the same language codes as for synthesis, with `auto` as the upload default.
+
+The server prepares the WAV with the active original checkpoint model. It stores the upload by catalog model, voice and manifest path and restores it at startup or model activation. The quota of eight additional references includes both configured and uploaded profiles. Only uploads appear in `GET /v1/references` and can be deleted from that route. `GET /v1/expressions` lists both kinds for synthesis. Reference changes share the synthesis worker and return HTTP 503 while it is busy.
+
+`--reference-store` enables uploads for direct v2Pro and v2ProPlus checkpoint sessions. The server defaults to loopback and has no built-in authentication.
+
+### V5 Turbo and Dev expressions
+
+For an ABI-2 V5 pack, prepare an additional reference with the same GPT and SoVITS checkpoint, backend precision and a manifest that specifies the new WAV and transcript.
+
+```powershell
+python tools/export-native-diffusion.py --reference-only --checkpoint ./v5-reference.json --runtime D:/GPT-SoVITS --precision fp16 --output ./references/gentle
+```
+
+Add `"reference_profiles":{"gentle":"../references/gentle"}` to the base pack's `pack.json`. Paths are relative to the base pack directory. The overlay contains only the prepared reference, which includes semantic tokens, BERT features, acoustic features, mel frames and speaker conditioning. The runtime checks both checkpoint digests, the family, precision and channel dimensions before loading it. Use the same HTTP and WebSocket expression fields with ORT CUDA or native TensorRT.
 
 ## Cantonese, Japanese and Korean
 
-The native Mandarin and English frontend works with the standalone binary. To add Cantonese, Japanese and Korean phonemization, opt in to a local GPT-SoVITS installation with these text dependencies.
+The standalone binary provides Mandarin, English and Cantonese. Select `yue` explicitly to use the Cantonese phrase lexicon and the model's Cantonese phonemes.
+
+To run Japanese text and reference transcripts in Rust, add `native-ja` to the Cargo features. Unpack the matching NAIST-JDIC release and set `ALICE_NATIVE_TTS_JA_DICTIONARY` to the directory containing `metadata.json`. [JPreprocess 0.17.0 dictionary](https://github.com/jpreprocess/jpreprocess/releases/tag/v0.17.0)
+
+```powershell
+$env:ALICE_NATIVE_TTS_JA_DICTIONARY = "D:/dictionaries/naist-jdic"
+alice-tts serve ./voice.json --device cuda
+```
+
+Korean and deployments using the existing Japanese phonemizer can enable the text frontend from a local GPT-SoVITS installation.
 
 ```powershell
 $env:ALICE_NATIVE_TTS_MULTILINGUAL_FRONTEND = "1"
 alice-tts serve ./voice.json --device cuda --gpt-sovits-root D:/GPT-SoVITS
 ```
 
-Select `yue`, `ja` or `ko` in the request. The helper only provides phonemes. The native runtime performs the model inference. Direct-checkpoint reference transcripts still use the native Mandarin and English frontend.
+Select `ja` or `ko` in the request. The helper supplies phonemes and Rust runs inference. An explicitly configured Japanese dictionary takes precedence for `ja`. Enabling the helper preserves its Cantonese behavior for existing deployments. Direct checkpoint manifests use `reference_language` for the default transcript and optionally `language` in each `reference_profiles` entry. The same frontend prepares uploaded transcripts.
 
 ## Python client
 
@@ -128,8 +173,10 @@ from pathlib import Path
 from alice_tts import Client
 
 with Client() as client:
-    Path("speech.wav").write_bytes(client.synthesize("你好。"))
-    with client.speech_session() as session:
+    client.add_reference("gentle", Path("reference.wav").read_bytes(), "Nice to meet you.", language="en")
+    speech = client.synthesize("你好。", expression="gentle", intensity=0.35)
+    Path("speech.wav").write_bytes(speech)
+    with client.speech_session(boundary="manual") as session:
         session.append("收到。")
         session.finish()
         with Path("speech.pcm").open("wb") as output:
@@ -142,4 +189,4 @@ with Client() as client:
         print(session.metadata["sample_rate"])
 ```
 
-Use `Client.stream_pcm(...)` to iterate HTTP audio as it arrives. `AsyncClient` provides the same operations with `async with`, `await` and `async for`. Discovery and activation are available on both clients.
+Use `Client.stream_pcm(...)` to iterate HTTP audio as it arrives. `AsyncClient` provides the same operations with `async with`, `await` and `async for`. Both clients support model discovery, activation and `references()`, `add_reference(...)` and `remove_reference(...)`. The reference example requires `--reference-store`.

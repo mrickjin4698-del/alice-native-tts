@@ -12,7 +12,7 @@ Alice Native TTS 用 Rust 运行 GPT-SoVITS。`alice-tts` 可以写 WAV、通过
 应用交付音频，也可以常驻服务并复用已加载的模型。原生 v2Pro 路径用共享前端
 资源直接读取原始 `.ckpt` 和 `.pth`。
 
-> 实验运行时新增 v2ProPlus 原始权重直读、模型与声音管理、HTTP 流式输出和增量语音会话。查看 [运行时 API 与 Python SDK](docs/runtime-api.md) 和 [AnifLive-TTS 对照](docs/aniflive-runtime-parity.md)。
+> 实验运行时支持 v2ProPlus 原始权重直读、在线 WAV 参考、表达强度和增量语音会话。HTTP 同时提供 Alice 和 GPT-SoVITS 风格接口。[运行时 API 与 Python SDK](docs/runtime-api.md) · [AnifLive-TTS 对照](docs/aniflive-runtime-parity.md)
 
 ## 快速开始
 
@@ -157,7 +157,8 @@ cargo run --locked --release --features "r0-profiling r2-trt-native-cuda-vits" -
 
 ### 前端与适用范围
 
-原生前端支持普通话和英语。普通话发音使用批量 G2PW，英文 G2P 使用 GRU。选用本地 GPT-SoVITS 分词可增加粤语、日语、韩语，模型仍由原生运行时推理。[配置方式](docs/runtime-api.md#cantonese-japanese-and-korean)
+原生前端支持普通话、英语和粤语。日语可启用 Rust 前端并加载本地词典。韩语使用可选的 GPT-SoVITS 分词，推理由 Rust 执行。[配置方式](docs/runtime-api.md#cantonese-japanese-and-korean)
+
 文本规范化覆盖常用的数字、日期、时间、金额、百分比和温度格式。中文轻声、
 儿化以及依赖词性的英文同形异音词仍处于有限覆盖范围。
 

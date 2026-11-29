@@ -5,7 +5,7 @@ mod trt;
 
 mod prefetch;
 
-use super::ModelFamily;
+use super::{valid_reference_id, ModelFamily, MAX_REFERENCE_PROFILES};
 use crate::{
     check,
     frontend::Frontend,
@@ -18,7 +18,12 @@ use ort::{
     value::DynValue,
 };
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path, time::Instant};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 const MEL_CHANNELS: usize = 100;
 const BERT_CHANNELS: usize = 1024;
@@ -62,8 +67,10 @@ pub(super) struct Pack {
     feature_channels: usize,
     speaker_channels: usize,
     rope_channels: usize,
-    #[cfg(feature = "r2-trt-native")]
     gpt_checkpoint_sha256: Option<String>,
+    sovits_checkpoint_sha256: Option<String>,
+    #[serde(default)]
+    reference_profiles: BTreeMap<String, PathBuf>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -126,28 +133,15 @@ impl Schedule {
 impl Pack {
     pub(super) fn open(dir: &Path, manifest: serde_json::Value) -> Result<Self> {
         let pack: Self = serde_json::from_value(manifest)?;
-        let schedule = Schedule::for_family(pack.family)?;
-        if pack.abi != 2
-            || pack.sample_rate != schedule.sample_rate
-            || pack.reference_frames == 0
-            || pack.reference_frames > schedule.reference_limit
-            || !(1..=2048).contains(&pack.feature_channels)
-            || !(1..=2048).contains(&pack.speaker_channels)
-            || !(1..=256).contains(&pack.rope_channels)
-            || pack.reference_phones.is_empty()
-            || pack.reference_codes.is_empty()
+        let schedule = pack.validate_dimensions()?;
+        if (!schedule.v5 && !pack.reference_profiles.is_empty())
+            || pack.reference_profiles.len() > MAX_REFERENCE_PROFILES
             || pack
-                .reference_phones
-                .len()
-                .saturating_add(pack.reference_codes.len())
-                >= KV_CAPACITY
-            || pack
-                .reference_phones
-                .iter()
-                .any(|id| !(0..732).contains(id))
-            || pack.reference_codes.iter().any(|id| !(0..EOS).contains(id))
+                .reference_profiles
+                .keys()
+                .any(|id| !valid_reference_id(id))
         {
-            return Err(invalid("invalid native diffusion pack dimensions"));
+            return Err(invalid("invalid V5 reference profiles"));
         }
         for file in FILES {
             if !dir.join(file).is_file() {
@@ -155,6 +149,63 @@ impl Pack {
             }
         }
         Ok(pack)
+    }
+
+    fn validate_dimensions(&self) -> Result<Schedule> {
+        let schedule = Schedule::for_family(self.family)?;
+        if self.abi != 2
+            || self.sample_rate != schedule.sample_rate
+            || self.reference_frames == 0
+            || self.reference_frames > schedule.reference_limit
+            || !(1..=2048).contains(&self.feature_channels)
+            || !(1..=2048).contains(&self.speaker_channels)
+            || !(1..=256).contains(&self.rope_channels)
+            || self.reference_phones.is_empty()
+            || self.reference_codes.is_empty()
+            || self
+                .reference_phones
+                .len()
+                .saturating_add(self.reference_codes.len())
+                >= KV_CAPACITY
+            || self
+                .reference_phones
+                .iter()
+                .any(|id| !(0..732).contains(id))
+            || self.reference_codes.iter().any(|id| !(0..EOS).contains(id))
+        {
+            return Err(invalid("invalid native diffusion pack dimensions"));
+        }
+        Ok(schedule)
+    }
+
+    fn validate_overlay(&self, overlay: &Self) -> Result<()> {
+        let same_checkpoint = |base: Option<&str>, candidate: Option<&str>| {
+            base.is_some_and(|hash| {
+                hash.len() == 64
+                    && hash.bytes().all(|c| c.is_ascii_hexdigit())
+                    && candidate.is_some_and(|other| other.eq_ignore_ascii_case(hash))
+            })
+        };
+        overlay.validate_dimensions()?;
+        if overlay.family != self.family
+            || overlay.precision != self.precision
+            || overlay.feature_channels != self.feature_channels
+            || overlay.speaker_channels != self.speaker_channels
+            || overlay.rope_channels != self.rope_channels
+            || !same_checkpoint(
+                self.gpt_checkpoint_sha256.as_deref(),
+                overlay.gpt_checkpoint_sha256.as_deref(),
+            )
+            || !same_checkpoint(
+                self.sovits_checkpoint_sha256.as_deref(),
+                overlay.sovits_checkpoint_sha256.as_deref(),
+            )
+        {
+            return Err(invalid(
+                "V5 reference was prepared for a different model or precision",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -433,7 +484,6 @@ struct OrtAcoustics {
     vocoder: OrtSession,
     host: MemoryInfo,
     device: MemoryInfo,
-    speaker: ort::value::Tensor<f32>,
 }
 
 enum Acoustics {
@@ -456,7 +506,8 @@ pub(super) struct Session {
     gpt: Gpt,
     acoustic: AcousticSession,
     pack: Pack,
-    reference_bert: Vec<f32>,
+    reference: PreparedReference,
+    profiles: BTreeMap<String, PreparedReference>,
     profile: bool,
     first_pcm_tokens: Option<usize>,
     gpt_prefetch: bool,
@@ -465,11 +516,84 @@ pub(super) struct Session {
 struct AcousticSession {
     graphs: Acoustics,
     schedule: Schedule,
-    reference_features: Frames,
-    reference_mel: Frames,
     rope: Vec<f32>,
     rope_channels: usize,
     rolling_pcm: bool,
+}
+
+struct PreparedReference {
+    prompt: ReferencePrompt,
+    acoustics: ReferenceAcoustics,
+}
+
+struct ReferencePrompt {
+    phones: Vec<i64>,
+    codes: Vec<i64>,
+    bert: Vec<f32>,
+}
+
+struct ReferenceAcoustics {
+    features: Frames,
+    mel: Frames,
+    speaker: ort::value::Tensor<f32>,
+}
+
+struct ReferenceInput<'a> {
+    prompt: &'a ReferencePrompt,
+    acoustics: &'a ReferenceAcoustics,
+}
+
+impl PreparedReference {
+    fn load(dir: &Path, pack: &Pack) -> Result<Self> {
+        let speaker = read_f32(dir, "reference_speaker.f32", pack.speaker_channels)?;
+        Ok(Self {
+            prompt: ReferencePrompt {
+                phones: pack.reference_phones.clone(),
+                codes: pack.reference_codes.clone(),
+                bert: read_f32(
+                    dir,
+                    "reference_bert.f32",
+                    BERT_CHANNELS * pack.reference_phones.len(),
+                )?,
+            },
+            acoustics: ReferenceAcoustics {
+                features: Frames::read(
+                    dir,
+                    "reference_features.f32",
+                    pack.feature_channels,
+                    pack.reference_frames,
+                )?,
+                mel: Frames::read(
+                    dir,
+                    "reference_mel.f32",
+                    MEL_CHANNELS,
+                    pack.reference_frames,
+                )?,
+                speaker: tf(vec![1, speaker.len(), 1], speaker)?,
+            },
+        })
+    }
+}
+
+impl ReferenceAcoustics {
+    fn blend(&self, selected: &Self, intensity: f32) -> Result<Self> {
+        use crate::conditioning::blend_rows;
+        let frames = |base: &Frames, selected: &Frames| Frames {
+            channels: selected.channels,
+            len: selected.len,
+            values: blend_rows(&base.values, &selected.values, selected.channels, intensity),
+        };
+        let (_, base_speaker) = self.speaker.try_extract_tensor::<f32>()?;
+        let (_, speaker) = selected.speaker.try_extract_tensor::<f32>()?;
+        Ok(Self {
+            features: frames(&self.features, &selected.features),
+            mel: frames(&self.mel, &selected.mel),
+            speaker: tf(
+                vec![1, speaker.len(), 1],
+                blend_rows(base_speaker, speaker, speaker.len(), intensity),
+            )?,
+        })
+    }
 }
 
 struct AcousticPrefix {
@@ -522,30 +646,21 @@ impl Session {
         cancel: &impl Fn() -> bool,
     ) -> Result<Self> {
         let schedule = Schedule::for_family(pack.family)?;
-        let reference_bert = read_f32(
-            dir,
-            "reference_bert.f32",
-            BERT_CHANNELS * pack.reference_phones.len(),
-        )?;
-        let reference_features = Frames::read(
-            dir,
-            "reference_features.f32",
-            pack.feature_channels,
-            pack.reference_frames,
-        )?;
-        let reference_mel = Frames::read(
-            dir,
-            "reference_mel.f32",
-            MEL_CHANNELS,
-            pack.reference_frames,
-        )?;
-        let speaker = read_f32(dir, "reference_speaker.f32", pack.speaker_channels)?;
+        let reference = PreparedReference::load(dir, &pack)?;
+        let mut profiles = BTreeMap::new();
+        for (id, overlay_dir) in &pack.reference_profiles {
+            check(cancel)?;
+            let overlay_dir = dir.join(overlay_dir);
+            let overlay = serde_json::from_slice(&fs::read(overlay_dir.join("pack.json"))?)?;
+            pack.validate_overlay(&overlay)?;
+            profiles.insert(id.clone(), PreparedReference::load(&overlay_dir, &overlay)?);
+        }
         let rope = read_f32(dir, "rope.f32", schedule.frame_budget * pack.rope_channels)?;
         check(cancel)?;
         let frontend = Frontend::load(dir, Backend::Cpu)?;
         let gpt = Gpt::load(dir, backend, &pack)?;
         check(cancel)?;
-        let acoustics = Acoustics::load(dir, &pack, backend, speaker, cancel)?;
+        let acoustics = Acoustics::load(dir, &pack, backend, cancel)?;
         check(cancel)?;
         let profile = std::env::var("ALICE_NATIVE_TTS_DIFFUSION_PROFILE").as_deref() == Ok("1");
         let rolling_pcm =
@@ -557,10 +672,12 @@ impl Session {
         };
         let gpt_prefetch = match backend {
             #[cfg(feature = "r1-cuda-ep")]
-            Backend::Cuda => match std::env::var_os("ALICE_NATIVE_TTS_V5_GPT_PREFETCH") {
-                Some(value) => value == "1",
-                None => first_pcm_tokens.is_some(),
-            },
+            Backend::Cuda if schedule.v5 => {
+                match std::env::var_os("ALICE_NATIVE_TTS_V5_GPT_PREFETCH") {
+                    Some(value) => value == "1",
+                    None => first_pcm_tokens.is_some(),
+                }
+            }
             _ => false,
         };
         Ok(Self {
@@ -569,44 +686,77 @@ impl Session {
             acoustic: AcousticSession {
                 graphs: acoustics,
                 schedule,
-                reference_features,
-                reference_mel,
                 rope,
                 rope_channels: pack.rope_channels,
                 rolling_pcm,
             },
             pack,
-            reference_bert,
+            reference,
+            profiles,
             profile,
             first_pcm_tokens,
             gpt_prefetch,
         })
     }
 
+    pub(super) fn expressions(&self) -> Vec<String> {
+        self.profiles.keys().cloned().collect()
+    }
+
     pub(super) fn synthesize(
         &mut self,
         text: &str,
+        profile: &str,
+        intensity: f32,
         cancel: &impl Fn() -> bool,
         mut emit: impl FnMut(&[f32]),
     ) -> Result<()> {
+        let use_default = profile == "default" || intensity == 0.0;
+        let selected = if use_default {
+            &self.reference
+        } else {
+            self.profiles
+                .get(profile)
+                .ok_or_else(|| invalid("unknown V5 reference profile"))?
+        };
+        let mixed = (!use_default && intensity < 1.0)
+            .then(|| {
+                self.reference
+                    .acoustics
+                    .blend(&selected.acoustics, intensity)
+            })
+            .transpose()?;
+        let reference = ReferenceInput {
+            prompt: &selected.prompt,
+            acoustics: mixed.as_ref().unwrap_or(&selected.acoustics),
+        };
         let mut timings = Timings::default();
-        if let (true, Some(first), Gpt::Onnx(gpt)) =
-            (self.gpt_prefetch, self.first_pcm_tokens, &mut self.gpt)
-        {
+        if let (true, Gpt::Onnx(gpt)) = (self.gpt_prefetch, &mut self.gpt) {
             prefetch::synthesize(
                 gpt,
                 &mut self.frontend,
                 &mut self.acoustic,
                 &self.pack,
-                &self.reference_bert,
+                &reference,
                 text,
-                first,
+                self.first_pcm_tokens,
                 cancel,
                 &mut timings,
                 &mut emit,
             )?;
         } else {
-            self.synthesize_serial(text, cancel, &mut timings, &mut emit)?;
+            Self::synthesize_serial(
+                &mut self.gpt,
+                &mut self.frontend,
+                &mut self.acoustic,
+                &self.pack,
+                &reference,
+                self.first_pcm_tokens,
+                text,
+                cancel,
+                &mut timings,
+                &mut emit,
+            )?;
         }
         if self.profile {
             eprintln!(
@@ -618,7 +768,12 @@ impl Session {
     }
 
     fn synthesize_serial(
-        &mut self,
+        gpt: &mut Gpt,
+        frontend: &mut Frontend,
+        acoustic: &mut AcousticSession,
+        pack: &Pack,
+        reference: &ReferenceInput<'_>,
+        first_pcm_tokens: Option<usize>,
         text: &str,
         cancel: &impl Fn() -> bool,
         timings: &mut Timings,
@@ -632,13 +787,7 @@ impl Session {
                 phones,
                 all_phones,
                 bert,
-            }) = prepare_text(
-                &mut self.frontend,
-                &self.pack,
-                &self.reference_bert,
-                fragment,
-                cancel,
-            )?
+            }) = prepare_text(frontend, reference.prompt, fragment, cancel)?
             else {
                 continue;
             };
@@ -646,20 +795,17 @@ impl Session {
             let mut gpt_start = Instant::now();
             let mut prefix = None;
             let fragment_seed = seed;
-            let first_pcm_tokens = self.first_pcm_tokens.filter(|_| timings.fragments == 0);
-            let channels = self.pack.feature_channels;
-            let codes = self.gpt.synthesize(
-                all_phones,
-                bert,
-                &self.pack.reference_codes,
-                cancel,
-                |codes| {
+            let first_pcm_tokens = first_pcm_tokens.filter(|_| timings.fragments == 0);
+            let channels = pack.feature_channels;
+            let codes =
+                gpt.synthesize(all_phones, bert, &reference.prompt.codes, cancel, |codes| {
                     if first_pcm_tokens.is_some_and(|count| {
                         codes.len() == count
                             || codes.len() == V5_SECOND_PREFIX_TOKENS.max(count + 16)
                     }) {
                         timings.gpt_ms += milliseconds(gpt_start);
-                        self.acoustic.emit_prefix(
+                        acoustic.emit_prefix(
+                            reference.acoustics,
                             &mut prefix,
                             codes,
                             &phones,
@@ -673,11 +819,11 @@ impl Session {
                         gpt_start = Instant::now();
                     }
                     Ok(())
-                },
-            )?;
+                })?;
             timings.gpt_ms += milliseconds(gpt_start);
-            self.acoustic.finish_fragment(
-                &self.pack,
+            acoustic.finish_fragment(
+                reference.acoustics,
+                pack,
                 codes,
                 phones,
                 prefix,
@@ -700,8 +846,7 @@ struct PreparedText {
 
 fn prepare_text(
     frontend: &mut Frontend,
-    pack: &Pack,
-    reference_bert: &[f32],
+    prompt: &ReferencePrompt,
     fragment: &str,
     cancel: &impl Fn() -> bool,
 ) -> Result<Option<PreparedText>> {
@@ -709,15 +854,16 @@ fn prepare_text(
     if phones.is_empty() {
         return Ok(None);
     }
-    let reference = pack.reference_phones.len();
+    let reference = prompt.phones.len();
     let target = phones.len();
     if target_bert.len() != BERT_CHANNELS * target {
         return Err(invalid("invalid frontend BERT features"));
     }
-    let mut all_phones = pack.reference_phones.clone();
+    let mut all_phones = prompt.phones.clone();
     all_phones.extend_from_slice(&phones);
     let mut bert = Vec::with_capacity(BERT_CHANNELS * (reference + target));
-    for (prompt, text) in reference_bert
+    for (prompt, text) in prompt
+        .bert
         .chunks_exact(reference)
         .zip(target_bert.chunks_exact(target))
     {
@@ -734,6 +880,7 @@ fn prepare_text(
 impl AcousticSession {
     fn finish_fragment(
         &mut self,
+        reference: &ReferenceAcoustics,
         pack: &Pack,
         codes: Vec<i64>,
         phones: Vec<i64>,
@@ -746,14 +893,16 @@ impl AcousticSession {
     ) -> Result<()> {
         check(cancel)?;
         let start = Instant::now();
-        let features = self.graphs.features(codes, phones, pack.feature_channels)?;
+        let features =
+            self.graphs
+                .features(&reference.speaker, codes, phones, pack.feature_channels)?;
         timings.features_ms += milliseconds(start);
         let has_prefix = prefix.is_some();
         let (mel, emitted, overlap) =
-            self.diffuse(&features, prefix, seed, cancel, timings, emit)?;
+            self.diffuse(reference, &features, prefix, seed, cancel, timings, emit)?;
         if has_prefix {
             // Later text fragments keep the noise sequence from full-fragment synthesis.
-            let window = self.schedule.target_frames(self.reference_mel.len);
+            let window = self.schedule.target_frames(reference.mel.len);
             *seed = fragment_end_seed(fragment_seed, features.len, window);
         }
         check(cancel)?;
@@ -771,6 +920,7 @@ impl AcousticSession {
 
     fn emit_prefix(
         &mut self,
+        reference: &ReferenceAcoustics,
         prefix: &mut Option<AcousticPrefix>,
         codes: &[i64],
         phones: &[i64],
@@ -782,9 +932,12 @@ impl AcousticSession {
     ) -> Result<()> {
         check(cancel)?;
         let started = Instant::now();
-        let features = self
-            .graphs
-            .features(codes.to_vec(), phones.to_vec(), channels)?;
+        let features = self.graphs.features(
+            &reference.speaker,
+            codes.to_vec(),
+            phones.to_vec(),
+            channels,
+        )?;
         timings.features_ms += milliseconds(started);
         if features.len != codes.len() * 4 {
             return Err(invalid(
@@ -796,7 +949,7 @@ impl AcousticSession {
         let history = prefix
             .as_ref()
             .map(|prior| (prior.features.tail(32), prior.mel.tail(32)));
-        let (conditioning, prompt) = self.prompt_for_chunk(history.as_ref(), &current);
+        let (conditioning, prompt) = self.prompt_for_chunk(reference, history.as_ref(), &current);
         let mut prefix_seed = *seed;
         let generated = self.denoise(conditioning, &prompt, &mut prefix_seed, cancel, timings)?;
         let mel = prefix.as_ref().map_or_else(
@@ -843,6 +996,7 @@ impl AcousticSession {
 
     fn diffuse(
         &mut self,
+        reference: &ReferenceAcoustics,
         target: &Frames,
         first: Option<AcousticPrefix>,
         seed: &mut u64,
@@ -850,7 +1004,7 @@ impl AcousticSession {
         timings: &mut Timings,
         emit: &mut impl FnMut(&[f32]),
     ) -> Result<(Frames, usize, Vec<f32>)> {
-        let reference_len = self.reference_mel.len;
+        let reference_len = reference.mel.len;
         let (start, mut history, mut output, mut emitted, overlap) = match first {
             Some(first) if first.mel.len < target.len => (
                 first.mel.len,
@@ -869,7 +1023,7 @@ impl AcousticSession {
         for start in (start..target.len).step_by(chunk_frames) {
             check(cancel)?;
             let current = target.slice(start, (start + chunk_frames).min(target.len));
-            let (features, mel) = self.prompt_for_chunk(history.as_ref(), &current);
+            let (features, mel) = self.prompt_for_chunk(reference, history.as_ref(), &current);
             let generated = self.denoise(features, &mel, seed, cancel, timings)?;
             if self.rolling_pcm
                 && start == 0
@@ -901,23 +1055,24 @@ impl AcousticSession {
 
     fn prompt_for_chunk(
         &self,
+        reference: &ReferenceAcoustics,
         history: Option<&(Frames, Frames)>,
         target: &Frames,
     ) -> (Frames, Frames) {
         match history {
             None => (
-                self.reference_features.append(target),
-                self.reference_mel.slice(0, self.reference_mel.len),
+                reference.features.append(target),
+                reference.mel.slice(0, reference.mel.len),
             ),
             Some((feat, mel)) if self.schedule.v5 => {
-                let tail = 32.min(feat.len).min(mel.len).min(self.reference_mel.len);
-                let prefix = self.reference_mel.len - tail;
-                let features = self
-                    .reference_features
+                let tail = 32.min(feat.len).min(mel.len).min(reference.mel.len);
+                let prefix = reference.mel.len - tail;
+                let features = reference
+                    .features
                     .slice(0, prefix)
                     .append(&feat.tail(tail))
                     .append(target);
-                let mel = self.reference_mel.slice(0, prefix).append(&mel.tail(tail));
+                let mel = reference.mel.slice(0, prefix).append(&mel.tail(tail));
                 (features, mel)
             }
             Some((feat, mel)) => (feat.append(target), mel.slice(0, mel.len)),
@@ -972,13 +1127,7 @@ impl AcousticSession {
 }
 
 impl Acoustics {
-    fn load(
-        dir: &Path,
-        pack: &Pack,
-        backend: Backend,
-        speaker: Vec<f32>,
-        cancel: &impl Fn() -> bool,
-    ) -> Result<Self> {
+    fn load(dir: &Path, pack: &Pack, backend: Backend, cancel: &impl Fn() -> bool) -> Result<Self> {
         #[cfg(feature = "r2-trt-native")]
         if backend == Backend::TensorRtNative {
             if let Some(root) = std::env::var_os("ALICE_NATIVE_TTS_DIFFUSION_TRT_ROOT") {
@@ -986,7 +1135,6 @@ impl Acoustics {
                     dir,
                     Path::new(&root),
                     pack,
-                    speaker,
                     cancel,
                 )?)));
             }
@@ -1022,15 +1170,20 @@ impl Acoustics {
                 MemoryType::Default,
             )?,
             device: MemoryInfo::new(device, 0, AllocatorType::Device, MemoryType::Default)?,
-            speaker: tf(vec![1, speaker.len(), 1], speaker)?,
         })))
     }
 
-    fn features(&mut self, codes: Vec<i64>, phones: Vec<i64>, channels: usize) -> Result<Frames> {
+    fn features(
+        &mut self,
+        speaker: &ort::value::Tensor<f32>,
+        codes: Vec<i64>,
+        phones: Vec<i64>,
+        channels: usize,
+    ) -> Result<Frames> {
         match self {
-            Self::Ort(ort) => ort_features(&mut ort.target, &ort.speaker, codes, phones, channels),
+            Self::Ort(ort) => ort_features(&mut ort.target, speaker, codes, phones, channels),
             #[cfg(feature = "r2-trt-native")]
-            Self::TensorRt(native) => native.features(codes, phones, channels),
+            Self::TensorRt(native) => native.features(speaker, codes, phones, channels),
         }
     }
 
@@ -1219,6 +1372,24 @@ fn fragments(text: &str) -> impl Iterator<Item = &str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v5_overlay_requires_both_checkpoint_digests() {
+        let mut manifest = serde_json::json!({
+            "abi": 2, "family": "v5turbo", "sample_rate": 48_000, "precision": "fp16",
+            "reference_phones": [10], "reference_codes": [1], "reference_frames": 120,
+            "feature_channels": 512, "speaker_channels": 512, "rope_channels": 64,
+            "gpt_checkpoint_sha256": "a".repeat(64),
+            "sovits_checkpoint_sha256": "b".repeat(64),
+        });
+        let base: Pack = serde_json::from_value(manifest.clone()).unwrap();
+        manifest["reference_frames"] = serde_json::json!(320);
+        let overlay = serde_json::from_value(manifest.clone()).unwrap();
+        base.validate_overlay(&overlay).unwrap();
+        manifest["sovits_checkpoint_sha256"] = serde_json::json!("c".repeat(64));
+        let other: Pack = serde_json::from_value(manifest).unwrap();
+        assert!(base.validate_overlay(&other).is_err());
+    }
 
     #[test]
     fn full_gpt_cache_requires_an_end_token() {

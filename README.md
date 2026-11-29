@@ -12,7 +12,7 @@ Alice Native TTS runs GPT-SoVITS in Rust. Use `alice-tts` to write a WAV, pipe a
 into an application, or keep a model loaded for repeated requests. The native
 v2Pro path reads original `.ckpt` and `.pth` files with shared frontend assets.
 
-> The experimental runtime adds original v2ProPlus checkpoint inference, model and voice discovery, HTTP streaming and incremental speech sessions. See the [runtime API and Python client](docs/runtime-api.md) and the [AnifLive-TTS comparison](docs/aniflive-runtime-parity.md).
+> The experimental runtime adds original v2ProPlus checkpoint inference, online WAV references, expression intensity and incremental speech sessions. It serves Alice and GPT-SoVITS-style HTTP requests. [Runtime API and Python client](docs/runtime-api.md) · [AnifLive-TTS comparison](docs/aniflive-runtime-parity.md)
 
 ## Quick start
 
@@ -166,11 +166,14 @@ fingerprint.
 
 ### Native frontend and scope
 
-The native frontend handles Mandarin and English using batched G2PW and
-GRU-based English G2P. The optional GPT-SoVITS phonemizer adds Cantonese,
-Japanese and Korean with native model inference. [Setup](docs/runtime-api.md#cantonese-japanese-and-korean) Number, date, time, currency, percentage and temperature
-normalization covers supported display forms. Pronunciation coverage is limited
-for neutral tones, erhua and English homographs that depend on part of speech.
+The native frontend handles Mandarin, English and Cantonese. Japanese can
+use the optional Rust frontend with a local dictionary. Korean uses the
+optional GPT-SoVITS phonemizer while Rust runs inference.
+[Language setup](docs/runtime-api.md#cantonese-japanese-and-korean)
+
+Number, date, time, currency, percentage and temperature normalization
+covers supported display forms. Pronunciation coverage is limited for
+neutral tones, erhua and English homographs that depend on part of speech.
 
 ABI-1 uses a 512-token GPT cache, fixed speed 1.0 and zero acoustic noise.
 ABI-2 uses family-specific diffusion settings. Cancellation is cooperative at

@@ -2,10 +2,11 @@
 
 import json
 from asyncio import wait_for
+from base64 import b64encode
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 
 import httpx
 from websockets.asyncio.client import connect as async_connect
@@ -47,8 +48,20 @@ def _options(model, voice, language, request_id):
     }.items() if value is not None}
 
 
-def _expression(profile):
-    return {"expression": {"profile": profile}} if profile is not None else {}
+def _expression(profile, intensity):
+    if profile is None:
+        if intensity is not None:
+            raise ValueError("expression is required with intensity")
+        return {}
+    expression = {"profile": profile}
+    if intensity is not None:
+        expression["intensity"] = intensity
+    return {"expression": expression}
+
+
+def _reference(id, wav, text, language):
+    return {"id": id, "wav_base64": b64encode(wav).decode("ascii"),
+            "text": text, "language": language}
 
 
 def _input(text, segments):
@@ -164,25 +177,34 @@ class Client:
     def expressions(self) -> list[dict]:
         return _check(self._http.get("/v1/expressions")).json()["data"]
 
+    def references(self) -> dict:
+        return _check(self._http.get("/v1/references")).json()
+
+    def add_reference(self, id: str, wav: bytes, text: str, *, language: str = "auto") -> dict:
+        return _check(self._http.post("/v1/references", json=_reference(id, wav, text, language))).json()
+
+    def remove_reference(self, id: str) -> None:
+        _check(self._http.delete("/v1/references/" + quote(id, safe="")))
+
     def activate(self, model: str, voice: str | None = None) -> dict:
         body = _options(model, voice, None, None)
         return _check(self._http.post("/v1/models/activate", json=body)).json()
 
-    def synthesize(self, text: str | None = None, *, segments=None, expression=None, model=None, voice=None, language=None, request_id=None) -> bytes:
+    def synthesize(self, text: str | None = None, *, segments=None, expression=None, intensity=None, model=None, voice=None, language=None, request_id=None) -> bytes:
         body = {
             **_input(text, segments),
             "response_format": "wav",
-            **_expression(expression),
+            **_expression(expression, intensity),
             **_options(model, voice, language, request_id),
         }
         return _check(self._http.post("/v1/audio/speech", json=body)).content
 
     @contextmanager
-    def stream_pcm(self, text: str | None = None, *, segments=None, expression=None, model=None, voice=None, language=None, request_id=None) -> Iterator[PcmStream]:
+    def stream_pcm(self, text: str | None = None, *, segments=None, expression=None, intensity=None, model=None, voice=None, language=None, request_id=None) -> Iterator[PcmStream]:
         body = {
             **_input(text, segments),
             "stream": True,
-            **_expression(expression),
+            **_expression(expression, intensity),
             **_options(model, voice, language, request_id),
         }
         with self._http.stream("POST", "/v1/audio/speech", json=body) as response:
@@ -198,8 +220,10 @@ class Client:
         return _check(self._http.post("/v1/audio/cancel", json={"request_id": request_id})).json()
 
     @contextmanager
-    def speech_session(self, *, expression=None, model=None, voice=None, language=None, request_id=None) -> Iterator[SpeechSession]:
-        body = {"op": "start", **_expression(expression), **_options(model, voice, language, request_id)}
+    def speech_session(self, *, expression=None, intensity=None, model=None, voice=None, language=None, request_id=None, boundary=None) -> Iterator[SpeechSession]:
+        body = {"op": "start", **_expression(expression, intensity), **_options(model, voice, language, request_id)}
+        if boundary is not None:
+            body["boundary"] = boundary
         with connect(self._ws, open_timeout=self._timeout, additional_headers=self._headers) as socket:
             socket.send(json.dumps(body))
             yield SpeechSession(socket, _start(socket.recv(timeout=self._timeout)), self._timeout)
@@ -236,25 +260,34 @@ class AsyncClient:
     async def expressions(self) -> list[dict]:
         return _check(await self._http.get("/v1/expressions")).json()["data"]
 
+    async def references(self) -> dict:
+        return _check(await self._http.get("/v1/references")).json()
+
+    async def add_reference(self, id: str, wav: bytes, text: str, *, language: str = "auto") -> dict:
+        return _check(await self._http.post("/v1/references", json=_reference(id, wav, text, language))).json()
+
+    async def remove_reference(self, id: str) -> None:
+        _check(await self._http.delete("/v1/references/" + quote(id, safe="")))
+
     async def activate(self, model: str, voice: str | None = None) -> dict:
         body = _options(model, voice, None, None)
         return _check(await self._http.post("/v1/models/activate", json=body)).json()
 
-    async def synthesize(self, text: str | None = None, *, segments=None, expression=None, model=None, voice=None, language=None, request_id=None) -> bytes:
+    async def synthesize(self, text: str | None = None, *, segments=None, expression=None, intensity=None, model=None, voice=None, language=None, request_id=None) -> bytes:
         body = {
             **_input(text, segments),
             "response_format": "wav",
-            **_expression(expression),
+            **_expression(expression, intensity),
             **_options(model, voice, language, request_id),
         }
         return _check(await self._http.post("/v1/audio/speech", json=body)).content
 
     @asynccontextmanager
-    async def stream_pcm(self, text: str | None = None, *, segments=None, expression=None, model=None, voice=None, language=None, request_id=None) -> AsyncIterator[AsyncPcmStream]:
+    async def stream_pcm(self, text: str | None = None, *, segments=None, expression=None, intensity=None, model=None, voice=None, language=None, request_id=None) -> AsyncIterator[AsyncPcmStream]:
         body = {
             **_input(text, segments),
             "stream": True,
-            **_expression(expression),
+            **_expression(expression, intensity),
             **_options(model, voice, language, request_id),
         }
         async with self._http.stream("POST", "/v1/audio/speech", json=body) as response:
@@ -270,8 +303,10 @@ class AsyncClient:
         return _check(await self._http.post("/v1/audio/cancel", json={"request_id": request_id})).json()
 
     @asynccontextmanager
-    async def speech_session(self, *, expression=None, model=None, voice=None, language=None, request_id=None) -> AsyncIterator[AsyncSpeechSession]:
-        body = {"op": "start", **_expression(expression), **_options(model, voice, language, request_id)}
+    async def speech_session(self, *, expression=None, intensity=None, model=None, voice=None, language=None, request_id=None, boundary=None) -> AsyncIterator[AsyncSpeechSession]:
+        body = {"op": "start", **_expression(expression, intensity), **_options(model, voice, language, request_id)}
+        if boundary is not None:
+            body["boundary"] = boundary
         async with async_connect(self._ws, open_timeout=self._timeout, additional_headers=self._headers) as socket:
             await socket.send(json.dumps(body))
             event = await wait_for(socket.recv(), self._timeout)

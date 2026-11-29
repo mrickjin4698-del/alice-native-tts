@@ -1,7 +1,7 @@
-//! Run CPU text/GPT work ahead of the CUDA acoustic consumer for V5 prefixes.
+//! Run CPU text/GPT work ahead of the CUDA acoustic consumer for V5.
 use super::{
     fragments, milliseconds, prepare_text, AcousticSession, Frontend, OrtGpt, Pack, PreparedText,
-    Timings, V5_SECOND_PREFIX_TOKENS,
+    ReferenceInput, Timings, V5_SECOND_PREFIX_TOKENS,
 };
 use crate::{check, invalid, Error, Result};
 use std::{
@@ -23,9 +23,9 @@ pub(super) fn synthesize(
     frontend: &mut Frontend,
     acoustic: &mut AcousticSession,
     pack: &Pack,
-    reference_bert: &[f32],
+    reference: &ReferenceInput<'_>,
     text: &str,
-    first_tokens: usize,
+    first_tokens: Option<usize>,
     cancel: &impl Fn() -> bool,
     timings: &mut Timings,
     emit: &mut impl FnMut(&[f32]),
@@ -40,7 +40,7 @@ pub(super) fn synthesize(
             let mut gpt_ms = 0.0;
             let mut first_fragment = true;
             let send_job = |job| send.send(job).map_err(|_| Error::Cancelled);
-            let second_tokens = V5_SECOND_PREFIX_TOKENS.max(first_tokens + 16);
+            let prefixes = first_tokens.map(|first| (first, V5_SECOND_PREFIX_TOKENS.max(first + 16)));
             for fragment in fragments(text) {
                 check(&cancelled)?;
                 let started = Instant::now();
@@ -48,7 +48,7 @@ pub(super) fn synthesize(
                     phones,
                     all_phones,
                     bert,
-                }) = prepare_text(frontend, pack, reference_bert, fragment, &cancelled)?
+                }) = prepare_text(frontend, reference.prompt, fragment, &cancelled)?
                 else {
                     continue;
                 };
@@ -57,11 +57,11 @@ pub(super) fn synthesize(
                 let codes = gpt.synthesize(
                     all_phones,
                     bert,
-                    &pack.reference_codes,
+                    &reference.prompt.codes,
                     &cancelled,
                     |codes| {
                         if first_fragment
-                            && matches!(codes.len(), n if n == first_tokens || n == second_tokens)
+                            && prefixes.is_some_and(|(first, second)| matches!(codes.len(), n if n == first || n == second))
                         {
                             gpt_ms += milliseconds(started);
                             send_job(AcousticJob::Prefix {
@@ -102,6 +102,7 @@ pub(super) fn synthesize(
                 };
                 match job {
                     AcousticJob::Prefix { codes, phones } => acoustic.emit_prefix(
+                        reference.acoustics,
                         &mut prefix,
                         &codes,
                         &phones,
@@ -113,6 +114,7 @@ pub(super) fn synthesize(
                     )?,
                     AcousticJob::Complete { codes, phones } => {
                         acoustic.finish_fragment(
+                            reference.acoustics,
                             pack,
                             codes,
                             phones,

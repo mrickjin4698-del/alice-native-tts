@@ -231,6 +231,36 @@ def compare(torch, name, actual, expected, precision):
     return stats
 
 
+def write_reference(output, spec, helper, gpt_hash, precision, data, rope_channels):
+    phones, bert, prompt, reference, mel, speaker = data
+    for name, value in (("reference_bert", bert), ("reference_features", reference),
+                        ("reference_mel", mel), ("reference_speaker", speaker)):
+        write_tensor(value, output / (name + ".f32"))
+    return {
+        "abi": 2, "family": spec["family"], "sample_rate": FAMILIES[spec["family"]][0],
+        "precision": precision, "gpt_checkpoint_sha256": gpt_hash,
+        "sovits_checkpoint_sha256": helper["checkpoint_digest"](spec["sovits"]),
+        "reference_audio_sha256": helper["checkpoint_digest"](spec["reference_audio"]),
+        "reference_phones": list(phones), "reference_codes": prompt.flatten().cpu().tolist(),
+        "reference_frames": reference.shape[-1], "feature_channels": reference.shape[1],
+        "speaker_channels": speaker.shape[1], "rope_channels": rope_channels,
+    }
+
+
+def export_reference(torch, model, spec, args, helper, gpt_hash):
+    sample_rate, _, _, reference_limit, total_frames = FAMILIES[spec["family"]]
+    if int(model.vocoder_configs["sr"]) != sample_rate:
+        raise ValueError("the checkpoint uses an unexpected output sample rate")
+    with torch.inference_mode():
+        data = reference_data(torch, model, spec, reference_limit)
+        rotary = model.vits_model.cfm.estimator.rotary_embed
+        frequencies, _ = rotary.forward_from_seq_len(total_frames)
+    args.output.mkdir(parents=True, exist_ok=False)
+    pack = write_reference(args.output, spec, helper, gpt_hash, args.precision, data, frequencies.shape[-1])
+    (args.output / "pack.json").write_text(json.dumps(pack, indent=2) + "\n", encoding="utf-8")
+    print(f"Prepared V5 reference data in {args.output}", flush=True)
+
+
 def export(model, spec, args, helper, gpt_hash):
     import torch
 
@@ -323,20 +353,10 @@ def export(model, spec, args, helper, gpt_hash):
             export_graph(torch, args.output / "vocoder.onnx", wave, (mel.float(),),
                          ["mel"], ["waveform"], {"mel": {2: "frames"}, "waveform": {2: "samples"}})
 
-        for name, value in (("reference_bert", bert), ("reference_features", reference),
-                            ("reference_mel", mel), ("reference_speaker", speaker), ("rope", frequencies)):
-            write_tensor(value, args.output / (name + ".f32"))
-
-    pack = {
-        "abi": 2, "family": family, "sample_rate": sample_rate, "precision": args.precision,
-        "gpt_checkpoint_sha256": gpt_hash,
-        "sovits_checkpoint_sha256": helper["checkpoint_digest"](spec["sovits"]),
-        "reference_audio_sha256": helper["checkpoint_digest"](spec["reference_audio"]),
-        "reference_phones": list(phones), "reference_codes": prompt.flatten().cpu().tolist(),
-        "reference_frames": reference.shape[-1], "feature_channels": reference.shape[1],
-        "speaker_channels": speaker.shape[1], "rope_channels": frequencies.shape[-1],
-        "export_validation": validation,
-    }
+        data = phones, bert, prompt, reference, mel, speaker
+        pack = write_reference(args.output, spec, helper, gpt_hash, args.precision, data, frequencies.shape[-1])
+        write_tensor(frequencies, args.output / "rope.f32")
+    pack["export_validation"] = validation
     (args.output / "pack.json").write_text(json.dumps(pack, indent=2) + "\n", encoding="utf-8")
     print(f"Exported {family} ABI-2 pack to {args.output}", flush=True)
 
@@ -345,24 +365,38 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", required=True, type=Path)
     parser.add_argument("--runtime", required=True, type=Path)
-    parser.add_argument("--gpt-pack", required=True, type=Path, help="ABI-1 frontend and GPT graphs from the same checkpoint")
+    parser.add_argument("--gpt-pack", type=Path, help="ABI-1 frontend and GPT graphs from the same checkpoint")
+    parser.add_argument("--reference-only", action="store_true", help="prepare a V5 reference overlay without exporting graphs")
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--precision", choices=["fp32", "fp16"], default="fp32")
     args = parser.parse_args()
+    if not args.reference_only and args.gpt_pack is None:
+        parser.error("--gpt-pack is required when exporting graphs")
     for name in ("checkpoint", "runtime", "gpt_pack", "output"):
-        setattr(args, name, getattr(args, name).resolve())
+        value = getattr(args, name)
+        if value is not None:
+            setattr(args, name, value.resolve())
     if args.output.exists():
         raise FileExistsError(args.output)
     spec = checkpoint_spec(args.checkpoint, args.runtime, args.precision)
 
+    if args.reference_only and not spec["family"].startswith("v5"):
+        parser.error("--reference-only requires v5turbo or v5dev")
+
     import torch
     torch.set_num_threads(4)
     helper = runpy.run_path(str(TOOLS / "gpt-sovits-tensorrt.py"))
-    gpt_hash = verify_gpt_assets(torch, helper, args.gpt_pack, spec["gpt"])
+    gpt_hash = (
+        helper["checkpoint_digest"](spec["gpt"]) if args.reference_only
+        else verify_gpt_assets(torch, helper, args.gpt_pack, spec["gpt"])
+    )
     # Use the same checkpoint validation and device/precision settings as the worker.
     worker = runpy.run_path(str(TOOLS / "gpt-sovits-worker.py"))
     model, _, _, _ = worker["load"](spec)
-    export(model, spec, args, helper, gpt_hash)
+    if args.reference_only:
+        export_reference(torch, model, spec, args, helper, gpt_hash)
+    else:
+        export(model, spec, args, helper, gpt_hash)
 
 
 if __name__ == "__main__":

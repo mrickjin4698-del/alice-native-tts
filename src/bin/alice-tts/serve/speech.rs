@@ -1,16 +1,18 @@
 use super::{
-    pcm_bytes, synthesis_error, ApiError, Expression, Input, Output, Segment, ServerState,
-    SpeechRequest, Synthesis, MAX_TEXT_CHARS,
+    pcm_bytes, ApiError, Expression, Input, Output, Segment, ServerState, SpeechRequest, Synthesis,
+    MAX_TEXT_CHARS,
 };
-use crate::wav_spec;
 use axum::body::{Body, Bytes};
-use axum::extract::{rejection::JsonRejection, State};
+use axum::extract::{
+    rejection::{JsonRejection, QueryRejection},
+    Query, State,
+};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::Response;
 use axum::Json;
 use futures_util::stream;
 use serde::Deserialize;
-use std::io::{self, Cursor};
+use std::io;
 
 const MAX_WAV_SAMPLES: usize = 16 * 1024 * 1024;
 
@@ -78,7 +80,7 @@ fn speech_input(
                     .into_iter()
                     .map(|segment| Segment {
                         text: segment.text,
-                        expression: segment.expression.map(Expression::id),
+                        expression: segment.expression,
                     })
                     .collect(),
             ))
@@ -119,6 +121,102 @@ pub(super) async fn legacy_wav(
     wav(state.start_text(request)?).await
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CompatInput {
+    text: String,
+    text_lang: Option<String>,
+    #[serde(alias = "ref_audio_path")]
+    reference_id: Option<String>,
+    media_type: Option<CompatFormat>,
+    streaming_mode: Option<StreamingMode>,
+    speed_factor: Option<f64>,
+}
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum CompatFormat {
+    #[default]
+    Wav,
+    #[serde(alias = "pcm")]
+    Raw,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StreamingMode {
+    Bool(bool),
+    Number(u8),
+    Text(String),
+}
+
+impl StreamingMode {
+    fn enabled(self) -> Result<bool, ApiError> {
+        match self {
+            Self::Bool(value) => Ok(value),
+            Self::Number(mode @ (0 | 1)) => Ok(mode == 1),
+            Self::Text(value) if matches!(value.as_str(), "true" | "1") => Ok(true),
+            Self::Text(value) if matches!(value.as_str(), "false" | "0") => Ok(false),
+            _ => Err(ApiError::invalid(
+                "streaming_mode must be false, true, 0, or 1",
+            )),
+        }
+    }
+}
+
+pub(super) async fn compat_get(
+    State(state): State<ServerState>,
+    input: Result<Query<CompatInput>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    let Query(input) = input
+        .map_err(|error| ApiError::new(error.status(), "invalid_request", error.body_text()))?;
+    compat(&state, input).await
+}
+
+pub(super) async fn compat_post(
+    State(state): State<ServerState>,
+    input: Result<Json<CompatInput>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Json(input) = input?;
+    compat(&state, input).await
+}
+
+async fn compat(state: &ServerState, input: CompatInput) -> Result<Response, ApiError> {
+    if input.speed_factor.is_some_and(|speed| speed != 1.0) {
+        return Err(ApiError::invalid("only speed_factor 1.0 is supported"));
+    }
+    let stream = input
+        .streaming_mode
+        .map(StreamingMode::enabled)
+        .transpose()?
+        .unwrap_or(false);
+    let expression = input
+        .reference_id
+        .filter(|id| !id.is_empty())
+        .map(|profile| Expression {
+            profile,
+            enabled: None,
+            intensity: None,
+        });
+    let language = input
+        .text_lang
+        .map(|lang| lang.strip_prefix("all_").unwrap_or(&lang).to_owned());
+    let synthesis = state.start(
+        Input::Text(input.text),
+        language,
+        None,
+        None,
+        None,
+        expression,
+    )?;
+    match (input.media_type.unwrap_or_default(), stream) {
+        (CompatFormat::Wav, false) => wav(synthesis).await,
+        (CompatFormat::Raw, false) => buffered(synthesis, "audio/raw", false).await,
+        (CompatFormat::Wav, true) => Ok(stream_pcm(synthesis, "audio/wav", true)),
+        (CompatFormat::Raw, true) => Ok(stream_pcm(synthesis, "audio/raw", false)),
+    }
+}
+
 pub(super) async fn synthesize(
     State(state): State<ServerState>,
     input: Result<Json<SpeechInput>, JsonRejection>,
@@ -138,11 +236,11 @@ pub(super) async fn synthesize(
         request.model.as_deref(),
         request.voice.as_deref(),
         request.request_id,
-        request.expression.map(Expression::id),
+        request.expression,
     )?;
     match format {
         Format::Wav => wav(synthesis).await,
-        Format::Pcm => Ok(pcm(synthesis)),
+        Format::Pcm => Ok(stream_pcm(synthesis, "audio/pcm", false)),
     }
 }
 
@@ -163,11 +261,39 @@ fn audio_response(content_type: &'static str, synthesis: &Synthesis, body: Body)
     response
 }
 
-async fn wav(mut synthesis: Synthesis) -> Result<Response, ApiError> {
-    let mut bytes = Cursor::new(Vec::new());
-    let mut wav = hound::WavWriter::new(&mut bytes, wav_spec(synthesis.active.sample_rate()))
-        .map_err(synthesis_error)?;
-    let mut samples = 0;
+// RIFF uses an all-ones length for a live stream with no known sample count.
+fn wav_header(rate: u32, data_bytes: Option<u32>) -> Vec<u8> {
+    let mut header = Vec::with_capacity(44);
+    header.extend_from_slice(b"RIFF");
+    header.extend_from_slice(&data_bytes.map_or(u32::MAX, |size| size + 36).to_le_bytes());
+    header.extend_from_slice(b"WAVEfmt ");
+    header.extend_from_slice(&16u32.to_le_bytes());
+    header.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    header.extend_from_slice(&1u16.to_le_bytes()); // mono
+    header.extend_from_slice(&rate.to_le_bytes());
+    header.extend_from_slice(&(rate * 2).to_le_bytes());
+    header.extend_from_slice(&2u16.to_le_bytes());
+    header.extend_from_slice(&16u16.to_le_bytes());
+    header.extend_from_slice(b"data");
+    header.extend_from_slice(&data_bytes.unwrap_or(u32::MAX).to_le_bytes());
+    header
+}
+
+async fn wav(synthesis: Synthesis) -> Result<Response, ApiError> {
+    buffered(synthesis, "audio/wav", true).await
+}
+
+async fn buffered(
+    mut synthesis: Synthesis,
+    content_type: &'static str,
+    wav: bool,
+) -> Result<Response, ApiError> {
+    let mut bytes = if wav {
+        wav_header(synthesis.active.sample_rate(), None)
+    } else {
+        Vec::new()
+    };
+    let header_bytes = bytes.len();
     let cancelled = synthesis.cancelled.clone();
     loop {
         let next = tokio::select! {
@@ -178,52 +304,63 @@ async fn wav(mut synthesis: Synthesis) -> Result<Response, ApiError> {
         let Some(Output::Audio(pcm)) = next else {
             break;
         };
-        samples += pcm.len();
-        if samples > MAX_WAV_SAMPLES {
+        if (bytes.len() - header_bytes) / 2 + pcm.len() > MAX_WAV_SAMPLES {
             return Err(ApiError::new(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "audio_too_large",
                 "result exceeds the WAV size limit; request a PCM stream",
             ));
         }
-        let mut writer = wav.get_i16_writer(pcm.len() as u32);
-        for sample in pcm {
-            writer.write_sample(sample);
-        }
-        writer.flush().map_err(synthesis_error)?;
+        bytes.extend(pcm.into_iter().flat_map(i16::to_le_bytes));
     }
     synthesis.finish().await?;
-    wav.finalize().map_err(synthesis_error)?;
-    Ok(audio_response(
-        "audio/wav",
-        &synthesis,
-        Body::from(bytes.into_inner()),
-    ))
+    if wav {
+        let header = wav_header(
+            synthesis.active.sample_rate(),
+            Some((bytes.len() - header_bytes) as u32),
+        );
+        bytes[..header_bytes].copy_from_slice(&header);
+    }
+    Ok(audio_response(content_type, &synthesis, Body::from(bytes)))
 }
 
-fn pcm(synthesis: Synthesis) -> Response {
-    let mut response = audio_response("audio/pcm", &synthesis, Body::empty());
+fn stream_pcm(synthesis: Synthesis, content_type: &'static str, wav: bool) -> Response {
+    let mut response = audio_response(content_type, &synthesis, Body::empty());
+    let prefix = wav.then(|| wav_header(synthesis.active.sample_rate(), None));
     response
         .headers_mut()
         .insert("x-pcm-format", HeaderValue::from_static("s16le"));
-    *response.body_mut() = Body::from_stream(stream::unfold(Some(synthesis), |state| async move {
-        let mut synthesis = state?;
-        let cancelled = synthesis.cancelled.clone();
-        let next = tokio::select! {
-            biased;
-            _ = cancelled.wait() => {
-                return Some((Err(io::Error::new(io::ErrorKind::Interrupted, "synthesis cancelled")), None));
+    *response.body_mut() = Body::from_stream(stream::unfold(
+        Some((synthesis, prefix)),
+        |state| async move {
+            let (mut synthesis, prefix) = state?;
+            let cancelled = synthesis.cancelled.clone();
+            let next = tokio::select! {
+                biased;
+                _ = cancelled.wait() => {
+                    return Some((Err(io::Error::new(io::ErrorKind::Interrupted, "synthesis cancelled")), None));
+                }
+                next = synthesis.audio.recv() => next,
+            };
+            match next {
+                Some(Output::Audio(pcm)) => {
+                    let pcm = pcm_bytes(pcm);
+                    let bytes = match prefix {
+                        Some(mut header) => {
+                            header.extend(pcm);
+                            header
+                        }
+                        None => pcm,
+                    };
+                    Some((Ok(Bytes::from(bytes)), Some((synthesis, None))))
+                }
+                Some(Output::Flushed(_)) => unreachable!("speech requests cannot flush"),
+                None => match synthesis.finish().await {
+                    Ok(_) => None,
+                    Err(error) => Some((Err(io::Error::other(error.message)), None)),
+                },
             }
-            next = synthesis.audio.recv() => next,
-        };
-        match next {
-            Some(Output::Audio(pcm)) => Some((Ok(Bytes::from(pcm_bytes(pcm))), Some(synthesis))),
-            Some(Output::Flushed(_)) => unreachable!("speech requests cannot flush"),
-            None => match synthesis.finish().await {
-                Ok(_) => None,
-                Err(error) => Some((Err(io::Error::other(error.message)), None)),
-            },
-        }
-    }));
+        },
+    ));
     response
 }

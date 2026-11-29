@@ -1,14 +1,33 @@
 use crate::{invalid, Result};
-use std::path::Path;
+use std::{
+    io::{Cursor, Read},
+    path::Path,
+};
+
+pub(crate) const MAX_REFERENCE_WAV_BYTES: usize = 8 * 1024 * 1024;
 
 pub(crate) fn reference(path: &Path) -> Result<(Vec<f32>, Vec<f32>)> {
-    if std::fs::metadata(path)?.len() > 8 * 1024 * 1024 {
+    if std::fs::metadata(path)?.len() > MAX_REFERENCE_WAV_BYTES as u64 {
         return Err(invalid("reference WAV is too large"));
     }
-    let mut reader = hound::WavReader::open(path)?;
+    reference_reader(hound::WavReader::open(path)?)
+}
+
+pub(crate) fn reference_bytes(bytes: &[u8]) -> Result<(Vec<f32>, Vec<f32>)> {
+    if bytes.len() > MAX_REFERENCE_WAV_BYTES {
+        return Err(invalid("reference WAV is too large"));
+    }
+    reference_reader(hound::WavReader::new(Cursor::new(bytes))?)
+}
+
+fn reference_reader<R: Read>(mut reader: hound::WavReader<R>) -> Result<(Vec<f32>, Vec<f32>)> {
     let spec = reader.spec();
     if spec.channels == 0 || spec.channels > 2 || !(8_000..=96_000).contains(&spec.sample_rate) {
         return Err(invalid("reference requires mono/stereo WAV at 8–96 kHz"));
+    }
+    let declared_duration = f64::from(reader.duration()) / f64::from(spec.sample_rate);
+    if !(3.0..=10.0).contains(&declared_duration) {
+        return Err(invalid("reference must be 3–10 seconds long"));
     }
     let data: Vec<f32> = match spec.sample_format {
         hound::SampleFormat::Float => reader

@@ -10,7 +10,7 @@ use crate::{
 use std::{ffi::CStr, path::Path, time::Instant};
 
 enum Target {
-    TensorRt(Graph, Vec<f32>),
+    TensorRt(Graph),
     #[cfg(feature = "r1-cuda-ep")]
     Cuda(Box<CudaTarget>),
 }
@@ -25,13 +25,12 @@ struct Bucket {
 #[cfg(feature = "r1-cuda-ep")]
 struct CudaTarget {
     dynamic: ort::session::Session,
-    speaker: ort::value::Tensor<f32>,
     buckets: Vec<Bucket>,
 }
 
 #[cfg(feature = "r1-cuda-ep")]
 impl CudaTarget {
-    fn load(dir: &Path, family: ModelFamily, speaker: Vec<f32>) -> Result<Self> {
+    fn load(dir: &Path, family: ModelFamily) -> Result<Self> {
         use crate::Backend::Cuda;
         let mut buckets = Vec::new();
         if family == ModelFamily::V3 {
@@ -48,13 +47,13 @@ impl CudaTarget {
         }
         Ok(Self {
             dynamic: super::open_on(dir, "target_features", Cuda)?,
-            speaker: super::tf(vec![1, speaker.len(), 1], speaker)?,
             buckets,
         })
     }
 
     fn features(
         &mut self,
+        speaker: &ort::value::Tensor<f32>,
         mut codes: Vec<i64>,
         mut phones: Vec<i64>,
         channels: usize,
@@ -66,14 +65,14 @@ impl CudaTarget {
             .iter_mut()
             .find(|b| tokens <= b.tokens && text <= b.phones)
         else {
-            return super::ort_features(&mut self.dynamic, &self.speaker, codes, phones, channels);
+            return super::ort_features(&mut self.dynamic, speaker, codes, phones, channels);
         };
         codes.resize(bucket.tokens, 0);
         phones.resize(bucket.phones, 0);
         let mut outputs = bucket.session.run(ort::inputs! {
             "codes" => super::ti(vec![1, 1, bucket.tokens], codes)?,
             "phones" => super::ti(vec![1, bucket.phones], phones)?,
-            "speaker" => &self.speaker,
+            "speaker" => speaker,
             "code_count" => super::ti(vec![1], vec![tokens as i64])?,
             "phone_count" => super::ti(vec![1], vec![text as i64])?,
         })?;
@@ -101,7 +100,6 @@ impl Acoustics {
         pack_dir: &Path,
         root: &Path,
         pack: &Pack,
-        speaker: Vec<f32>,
         cancel: &impl Fn() -> bool,
     ) -> Result<Self> {
         let family = match pack.family {
@@ -123,11 +121,11 @@ impl Acoustics {
                 .split(',')
                 .any(|selected| selected.trim() == family);
         let target = if use_native {
-            Target::TensorRt(load("target_features.plan")?, speaker)
+            Target::TensorRt(load("target_features.plan")?)
         } else {
             #[cfg(feature = "r1-cuda-ep")]
             {
-                Target::Cuda(Box::new(CudaTarget::load(pack_dir, pack.family, speaker)?))
+                Target::Cuda(Box::new(CudaTarget::load(pack_dir, pack.family)?))
             }
             #[cfg(not(feature = "r1-cuda-ep"))]
             {
@@ -147,15 +145,17 @@ impl Acoustics {
 
     pub(super) fn features(
         &mut self,
+        speaker: &ort::value::Tensor<f32>,
         codes: Vec<i64>,
         phones: Vec<i64>,
         channels: usize,
     ) -> Result<Frames> {
-        let (target, speaker) = match &mut self.target {
-            Target::TensorRt(session, speaker) => (session, speaker),
+        let target = match &mut self.target {
+            Target::TensorRt(session) => session,
             #[cfg(feature = "r1-cuda-ep")]
-            Target::Cuda(cuda) => return cuda.features(codes, phones, channels),
+            Target::Cuda(cuda) => return cuda.features(speaker, codes, phones, channels),
         };
+        let (_, speaker) = speaker.try_extract_tensor::<f32>()?;
         let outputs = target.run(
             &[
                 Input::integers(c"codes", [1, 1, codes.len()], &codes),

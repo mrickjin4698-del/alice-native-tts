@@ -20,7 +20,8 @@ ABI-2 由 Rust 调度 GPT、目标特征解码、扩散和声码器。CLI 的 `i
    G2PW、英语词典和 GPT 图，校验 GPT 图学习参数的张量摘要，并生成接收
    host shape active length 的 step 图。已有 ABI-1 图仍须符合 512-token KV 接口。
 3. 在新目录生成 ABI-2 包。运行时会使用包内的参考语义 token、说话人条件、
-   提示 mel 和位置编码，换参考音频时重新导出。
+   提示 mel 和位置编码。V5 Turbo 和 Dev 可用同一套模型图配置额外的参考条件。
+   [V5 表达配置](runtime-api.md#v5-turbo-and-dev-expressions)
 
 ```powershell
 $GptSovitsPython = 'D:/GPT-SoVITS/runtime/python.exe'

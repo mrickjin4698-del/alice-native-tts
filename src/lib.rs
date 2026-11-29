@@ -4,6 +4,7 @@ mod audio;
 pub mod audio_fx;
 #[cfg(feature = "raw-checkpoint")]
 mod checkpoint_native;
+mod conditioning;
 mod frontend;
 mod inference;
 #[cfg(feature = "r2-trt-native")]

@@ -2,7 +2,7 @@
 use crate::native_trt::NativeTrtGpt;
 #[cfg(feature = "raw-checkpoint")]
 use crate::session::ModelFamily;
-use crate::session::ReferenceProfile;
+use crate::session::{phonemizer::Phonemizer, ReferenceProfile, MAX_REFERENCE_PROFILES};
 use crate::tensor_session::TensorSession;
 use crate::{
     audio, check,
@@ -1110,8 +1110,10 @@ pub struct NativeTts {
     first_sovits: Option<TensorSession>,
     full_trt: bool,
     reference: Conditioning,
+    mixed_acoustics: Option<AcousticReference>,
     selected_reference: String,
     alternate_references: BTreeMap<String, Conditioning>,
+    reference_sessions: Option<Box<ReferenceSessions>>,
     streaming: bool,
     #[cfg(feature = "r0-profiling")]
     ort_profiling: bool,
@@ -1121,11 +1123,58 @@ struct Conditioning {
     prompts: Tensor<i64>,
     #[cfg(feature = "r2-trt-native")]
     prompt_ids: Vec<i64>,
-    spec: DynValue,
-    sv: DynValue,
+    acoustics: AcousticReference,
     reference_phones: Vec<i64>,
     reference_features: Vec<f32>,
     prompt_tokens: usize,
+}
+
+struct AcousticReference {
+    spec: DynValue,
+    sv: DynValue,
+}
+
+impl AcousticReference {
+    fn blend(neutral: &Self, selected: &Self, intensity: f32) -> Result<Self> {
+        use crate::conditioning::blend_rows;
+        let (base_spec_shape, base_spec) = neutral.spec.try_extract_tensor::<f32>()?;
+        let (spec_shape, spec) = selected.spec.try_extract_tensor::<f32>()?;
+        let ([1, base_channels, base_frames], [1, channels, frames]) =
+            (&base_spec_shape[..], &spec_shape[..])
+        else {
+            return Err(invalid("invalid reference spectrum shape"));
+        };
+        let (base_sv_shape, base_sv) = neutral.sv.try_extract_tensor::<f32>()?;
+        let (sv_shape, sv) = selected.sv.try_extract_tensor::<f32>()?;
+        if channels != base_channels
+            || *channels <= 0
+            || *frames <= 0
+            || *base_frames <= 0
+            || base_sv_shape != sv_shape
+            || sv.is_empty()
+        {
+            return Err(invalid("incompatible acoustic reference shapes"));
+        }
+        Ok(Self {
+            spec: tf(
+                vec![1, *channels as usize, *frames as usize],
+                blend_rows(base_spec, spec, *channels as usize, intensity),
+            )?
+            .into_dyn(),
+            sv: tf(
+                sv_shape.iter().map(|&dim| dim as usize).collect::<Vec<_>>(),
+                blend_rows(base_sv, sv, sv.len(), intensity),
+            )?
+            .into_dyn(),
+        })
+    }
+}
+
+pub(crate) struct ReferenceOptions<'a> {
+    pub(crate) language: Option<&'a str>,
+    pub(crate) profiles: &'a BTreeMap<String, ReferenceProfile>,
+    pub(crate) phonemizer: Option<Phonemizer>,
+    pub(crate) online: bool,
 }
 
 struct ReferenceSessions {
@@ -1139,14 +1188,12 @@ impl ReferenceSessions {
     fn prepare(
         &mut self,
         frontend: &mut Frontend,
-        path: &Path,
+        audio: (Vec<f32>, Vec<f32>),
         text: &str,
         cancel: &impl Fn() -> bool,
     ) -> Result<Conditioning> {
         check(cancel)?;
-        let trace = LoadTrace::begin("read_reference_audio");
-        let (wav16, wav32) = audio::reference(path)?;
-        drop(trace);
+        let (wav16, wav32) = audio;
         let trace = LoadTrace::begin("frontend_reference_process");
         let (reference_phones, reference_features) = frontend.process(text, cancel)?;
         drop(trace);
@@ -1190,8 +1237,7 @@ impl ReferenceSessions {
             prompts,
             #[cfg(feature = "r2-trt-native")]
             prompt_ids,
-            spec,
-            sv,
+            acoustics: AcousticReference { spec, sv },
             reference_phones,
             reference_features,
             prompt_tokens,
@@ -1327,7 +1373,12 @@ impl NativeTts {
             &reference_path,
             reference_text,
             VoiceSource::Pack,
-            &BTreeMap::new(),
+            ReferenceOptions {
+                language: None,
+                profiles: &BTreeMap::new(),
+                phonemizer: None,
+                online: false,
+            },
             cancel,
         )
     }
@@ -1339,7 +1390,7 @@ impl NativeTts {
         sovits: &Path,
         family: ModelFamily,
         precision: NativePrecision,
-        profiles: &BTreeMap<String, ReferenceProfile>,
+        references: ReferenceOptions<'_>,
         cancel: &impl Fn() -> bool,
     ) -> Result<Self> {
         let (Some(reference), Some(transcript)) = (
@@ -1357,7 +1408,7 @@ impl NativeTts {
             reference,
             transcript,
             VoiceSource::Checkpoint(Box::new(graphs)),
-            profiles,
+            references,
             cancel,
         )
     }
@@ -1367,7 +1418,7 @@ impl NativeTts {
         reference_path: &Path,
         reference_text: &str,
         mut voice: VoiceSource,
-        profiles: &BTreeMap<String, ReferenceProfile>,
+        references: ReferenceOptions<'_>,
         cancel: &impl Fn() -> bool,
     ) -> Result<Self> {
         let dir = &config.model_dir;
@@ -1414,16 +1465,26 @@ impl NativeTts {
             speaker: TensorSession::shared(dir, "sv_embedding", Backend::Cpu, full_trt)?,
         };
         drop(trace);
-        let reference =
-            reference_sessions.prepare(&mut frontend, reference_path, reference_text, cancel)?;
+        if let Some(phonemizer) = references.phonemizer {
+            frontend.set_phonemizer(phonemizer);
+        }
+        frontend.set_language(references.language);
+        let trace = LoadTrace::begin("read_reference_audio");
+        let audio = audio::reference(reference_path)?;
+        drop(trace);
+        let reference = reference_sessions.prepare(&mut frontend, audio, reference_text, cancel)?;
         let mut alternate_references = BTreeMap::new();
-        for (id, profile) in profiles {
+        for (id, profile) in references.profiles {
+            check(cancel)?;
+            frontend.set_language(Some(&profile.language));
+            let audio = audio::reference(&profile.audio)?;
             let prepared =
-                reference_sessions.prepare(&mut frontend, &profile.audio, &profile.text, cancel)?;
+                reference_sessions.prepare(&mut frontend, audio, &profile.text, cancel)?;
             alternate_references.insert(id.clone(), prepared);
         }
-        // Release reference-only executors before loading GPT and VITS.
-        drop(reference_sessions);
+        frontend.set_language(None);
+        // Release reference-only executors unless the caller accepts new references.
+        let reference_sessions = references.online.then(|| Box::new(reference_sessions));
         #[cfg(feature = "r2-trt-native")]
         let native_trt_gpt = if native_trt_enabled {
             check(cancel)?;
@@ -1555,8 +1616,10 @@ impl NativeTts {
             first_sovits,
             full_trt,
             reference,
+            mixed_acoustics: None,
             selected_reference: "default".into(),
             alternate_references,
+            reference_sessions,
             streaming: config.streaming,
             #[cfg(feature = "r0-profiling")]
             ort_profiling: std::env::var_os("ALICE_NATIVE_TTS_ORT_PROFILE_DIR").is_some(),
@@ -1575,7 +1638,50 @@ impl NativeTts {
         ids
     }
 
-    pub(crate) fn select_reference(&mut self, id: &str) -> Result<()> {
+    pub(crate) fn accepts_reference_wav(&self) -> bool {
+        self.reference_sessions.is_some()
+    }
+
+    pub(crate) fn add_reference_wav(
+        &mut self,
+        id: &str,
+        wav: &[u8],
+        text: &str,
+        language: &str,
+        cancel: &impl Fn() -> bool,
+    ) -> Result<()> {
+        if self.selected_reference == id || self.alternate_references.contains_key(id) {
+            return Err(invalid("reference profile already exists"));
+        }
+        if self.alternate_references.len() >= MAX_REFERENCE_PROFILES {
+            return Err(invalid(
+                "at most eight additional reference profiles are supported",
+            ));
+        }
+        let sessions = self
+            .reference_sessions
+            .as_mut()
+            .ok_or_else(|| invalid("this model does not accept WAV references"))?;
+        check(cancel)?;
+        let audio = audio::reference_bytes(wav)?;
+        self.frontend.set_language(Some(language));
+        let prepared = sessions.prepare(&mut self.frontend, audio, text, cancel);
+        self.frontend.set_language(None);
+        self.alternate_references.insert(id.to_owned(), prepared?);
+        Ok(())
+    }
+
+    pub(crate) fn remove_reference(&mut self, id: &str) -> Result<()> {
+        self.select_reference("default", 1.0)?;
+        self.alternate_references
+            .remove(id)
+            .ok_or_else(|| invalid("unknown reference profile"))?;
+        Ok(())
+    }
+
+    pub(crate) fn select_reference(&mut self, id: &str, intensity: f32) -> Result<()> {
+        self.mixed_acoustics = None;
+        let id = if intensity == 0.0 { "default" } else { id };
         if id != self.selected_reference {
             let next = self
                 .alternate_references
@@ -1584,6 +1690,14 @@ impl NativeTts {
             let previous = std::mem::replace(&mut self.reference, next);
             let previous_id = std::mem::replace(&mut self.selected_reference, id.to_owned());
             self.alternate_references.insert(previous_id, previous);
+        }
+        if id != "default" && intensity < 1.0 {
+            let neutral = &self.alternate_references["default"].acoustics;
+            self.mixed_acoustics = Some(AcousticReference::blend(
+                neutral,
+                &self.reference.acoustics,
+                intensity,
+            )?);
         }
         Ok(())
     }
@@ -2067,6 +2181,10 @@ impl NativeTts {
         }
         let mut bounded_preview_state: Option<BoundedPreviewState> = None;
         let cuda_vits_active = self.cuda_vits_active();
+        let acoustics = self
+            .mixed_acoustics
+            .as_ref()
+            .unwrap_or(&self.reference.acoustics);
         let mut vocoder_ms = 0.0;
         let mut delivery_ms = 0.0;
         let mut first_audio_tokens = 0;
@@ -2304,8 +2422,8 @@ impl NativeTts {
                         &mut self.sovits,
                         &tokens,
                         &phones,
-                        &self.reference.spec,
-                        &self.reference.sv,
+                        &acoustics.spec,
+                        &acoustics.sv,
                         false,
                         cuda_vits_active,
                         cancel,
@@ -2361,8 +2479,8 @@ impl NativeTts {
                         session,
                         &tokens,
                         &phones,
-                        &self.reference.spec,
-                        &self.reference.sv,
+                        &acoustics.spec,
+                        &acoustics.sv,
                         false,
                         cuda_vits_active,
                         cancel,
@@ -2516,8 +2634,8 @@ impl NativeTts {
                 &mut self.sovits,
                 &tokens,
                 &phones,
-                &self.reference.spec,
-                &self.reference.sv,
+                &acoustics.spec,
+                &acoustics.sv,
                 true,
                 cuda_vits_active,
                 cancel,
@@ -2536,8 +2654,8 @@ impl NativeTts {
                 self.sovits.run(ort::inputs! {
                     "pred_semantic" => pred_semantic,
                     "text_seq" => text_seq,
-                    "refer_spec" => &self.reference.spec,
-                    "sv_emb" => &self.reference.sv,
+                    "refer_spec" => &acoustics.spec,
+                    "sv_emb" => &acoustics.sv,
                     "noise_scale" => noise_scale
                 })
             })?;

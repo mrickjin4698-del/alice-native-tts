@@ -32,7 +32,7 @@ alice-tts worker MODEL [--warmup-text TEXT] [RUNTIME OPTIONS]
 fn print_usage() {
     print!("{USAGE}");
     #[cfg(feature = "server")]
-    println!("alice-tts serve MODEL | --catalog FILE [--bind ADDRESS] [--warmup-text TEXT] [RUNTIME OPTIONS]");
+    println!("alice-tts serve MODEL | --catalog FILE [--bind ADDRESS] [--warmup-text TEXT] [--reference-store DIR] [RUNTIME OPTIONS]");
     #[cfg(feature = "pack-tools")]
     println!("alice-tts pack --help");
     print!(
@@ -73,6 +73,8 @@ struct Flags {
     warmup: Option<String>,
     #[cfg(feature = "server")]
     bind: Option<SocketAddr>,
+    #[cfg(feature = "server")]
+    reference_store: Option<PathBuf>,
 }
 
 fn flags(command: &str, args: impl IntoIterator<Item = OsString>) -> SessionResult<Flags> {
@@ -99,6 +101,10 @@ fn flags(command: &str, args: impl IntoIterator<Item = OsString>) -> SessionResu
             }
             "--language" => result.language = Some(string(value, "language")?),
             "--warmup-text" => result.warmup = Some(string(value, "warmup text")?),
+            #[cfg(feature = "server")]
+            "--reference-store" if command == "serve" => {
+                result.reference_store = Some(value.into())
+            }
             #[cfg(feature = "server")]
             "--bind" if command == "serve" => {
                 let address = string(value, "bind address")?;
@@ -205,6 +211,7 @@ fn run() -> SessionResult<()> {
                 catalog,
                 flags.runtime,
                 flags.warmup,
+                flags.reference_store,
                 flags.bind.unwrap_or_else(|| ([127, 0, 0, 1], 8090).into()),
             );
         }

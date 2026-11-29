@@ -1,6 +1,9 @@
 pub mod normalize;
 use normalize::normalize;
+#[cfg(feature = "native-ja")]
+mod ja;
 mod pinyin;
+mod yue;
 use crate::profiling::{ProfileCollector, ProfilePhase};
 use crate::tensor_session::TensorSession;
 use crate::{
@@ -177,6 +180,8 @@ pub(crate) struct Frontend {
     cache_config: FrontendCacheConfig,
     parallel_frontend: bool,
     phonemizer: Option<Phonemizer>,
+    #[cfg(feature = "native-ja")]
+    japanese: Option<ja::Japanese>,
     override_language: Option<&'static str>,
 }
 
@@ -270,6 +275,8 @@ impl Frontend {
                     .as_deref()
                     == Some("1"),
             phonemizer: None,
+            #[cfg(feature = "native-ja")]
+            japanese: ja::Japanese::configured()?,
             override_language: None,
         })
     }
@@ -709,6 +716,10 @@ impl Frontend {
         Ok((phones, features))
     }
 
+    pub(crate) fn has_phonemizer(&self) -> bool {
+        self.phonemizer.is_some()
+    }
+
     pub(crate) fn set_phonemizer(&mut self, phonemizer: Phonemizer) {
         self.phonemizer = Some(phonemizer);
     }
@@ -738,15 +749,28 @@ impl Frontend {
         profile: &mut ProfileCollector,
     ) -> Result<(Vec<i64>, Vec<f32>)> {
         if let Some(language) = self.override_language {
-            let phonemizer = self
-                .phonemizer
-                .as_mut()
-                .ok_or_else(|| invalid("multilingual phonemizer is unavailable"))?;
-            let phones = phonemizer.phones(text, language, cancel)?;
-            let ids: Vec<_> = phones
-                .iter()
-                .map(|phone| self.phone(phone))
-                .collect::<Result<_>>()?;
+            #[cfg(feature = "native-ja")]
+            if let Some(japanese) = self.japanese.as_ref().filter(|_| language == "ja") {
+                let unknown = self.phone("UNK")?;
+                let ids: Vec<_> = japanese
+                    .symbols(text, cancel)?
+                    .into_iter()
+                    .map(|symbol| self.symbols.get(&symbol).copied().unwrap_or(unknown))
+                    .collect();
+                let features = vec![0.0; ids.len() * 1024];
+                return Ok((ids, features));
+            }
+            let ids = if let Some(phonemizer) = self.phonemizer.as_mut() {
+                let phones = phonemizer.phones(text, language, cancel)?;
+                phones
+                    .iter()
+                    .map(|phone| self.phone(phone))
+                    .collect::<Result<_>>()?
+            } else if language == "yue" {
+                yue::phones(self, text, cancel)?
+            } else {
+                return Err(invalid("multilingual phonemizer is unavailable"));
+            };
             let features = vec![0.0; ids.len() * 1024];
             return Ok((ids, features));
         }
@@ -964,6 +988,29 @@ impl EnglishModel {
             result.push(self.phonemes[token].clone());
         }
         result
+    }
+}
+
+pub(crate) fn native_japanese_enabled() -> bool {
+    #[cfg(feature = "native-ja")]
+    {
+        ja::enabled()
+    }
+    #[cfg(not(feature = "native-ja"))]
+    {
+        false
+    }
+}
+
+fn phrase_punctuation(ch: char) -> Option<&'static str> {
+    match ch {
+        ',' | '，' | '、' | ';' | '；' | ':' | '：' | '·' => Some(","),
+        '.' | '。' | '\n' | '$' => Some("."),
+        '!' | '！' => Some("!"),
+        '?' | '？' => Some("?"),
+        '-' | '—' | '～' | '~' => Some("-"),
+        '…' => Some("…"),
+        _ => None,
     }
 }
 
