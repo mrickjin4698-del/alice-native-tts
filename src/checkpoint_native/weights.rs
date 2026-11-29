@@ -178,6 +178,7 @@ fn check_profile(root: &Value<'_>, component: Component) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
 enum FloatStorage {
     F32,
     F16,
@@ -370,7 +371,7 @@ impl Weights {
         })
     }
 
-    pub(super) fn read(&mut self, name: &str, expected: &[usize]) -> Result<Vec<f32>> {
+    fn read_storage(&mut self, name: &str, expected: &[usize]) -> Result<(FloatStorage, Vec<u8>)> {
         let tensor = self
             .tensors
             .get(name)
@@ -400,13 +401,35 @@ impl Weights {
         }
         let mut data = vec![0; len];
         entry.read_exact(&mut data)?;
-        let floats = tensor.dtype.read(&data);
+        Ok((tensor.dtype, data))
+    }
+
+    pub(super) fn read(&mut self, name: &str, expected: &[usize]) -> Result<Vec<f32>> {
+        let (dtype, data) = self.read_storage(name, expected)?;
+        let floats = dtype.read(&data);
         if floats.iter().any(|value| !value.is_finite()) {
             return Err(invalid(format!(
                 "checkpoint tensor {name} contains non-finite values"
             )));
         }
         Ok(floats)
+    }
+
+    pub(super) fn read_half(&mut self, name: &str, expected: &[usize]) -> Result<Vec<f16>> {
+        let (dtype, bytes) = self.read_storage(name, expected)?;
+        let values: Vec<_> = match dtype {
+            FloatStorage::F16 => bytes
+                .chunks_exact(2)
+                .map(|chunk| f16::from_bits(u16::from_le_bytes([chunk[0], chunk[1]])))
+                .collect(),
+            other => other.read(&bytes).into_iter().map(f16::from_f32).collect(),
+        };
+        if values.iter().any(|value| !value.is_finite()) {
+            return Err(invalid(format!(
+                "checkpoint tensor {name} is out of range for FP16"
+            )));
+        }
+        Ok(values)
     }
 }
 

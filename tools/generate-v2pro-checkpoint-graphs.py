@@ -71,11 +71,13 @@ def write_fp16_graphs(directory, only=None):
         "sovits_stream": ["refer_spec", "sv_emb", "overlap_latent", "audio", "latent"],
     }
     fp32_io["sovits_plus_stream"] = fp32_io["sovits_stream"]
+    fp32_io["sovits_plus_trt_features"] = ["refer_spec", "sv_emb", "features", "condition"]
+    fp32_io["sovits_plus_trt_decode"] = ["latent", "condition", "audio"]
     for name, keep_io_types in fp32_io.items():
         path = directory / f"{name}.onnx"
         if only is not None and name != only:
             continue
-        if name == "sovits_plus_stream" and not path.exists() and only is None:
+        if name.startswith("sovits_plus_") and not path.exists() and only is None:
             continue
         model = onnx.load(path, load_external_data=False)
         # The converter tries to read initializer data. Represent the external

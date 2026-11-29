@@ -47,6 +47,41 @@ ALICE_TRT_EXPORT int32_t alice_trt_gpt_run_step(void* handle,
 ALICE_TRT_EXPORT void alice_trt_gpt_reset(void* handle);
 ALICE_TRT_EXPORT void alice_trt_gpt_destroy(void* handle);
 
+
+struct AliceTrtInitializer {
+  const char* name;
+  const void* data;
+  size_t bytes;
+};
+
+struct AliceTrtModel {
+  const char* stage;
+  const char* path;
+  const void* onnx;
+  size_t onnx_size;
+  const AliceTrtInitializer* weights;
+  size_t weight_count;
+};
+
+struct AliceTrtTensor {
+  const char* name;
+  const void* data;
+  size_t bytes;
+  int64_t shape[8];
+  size_t rank;
+  int32_t type;
+};
+
+ALICE_TRT_EXPORT void* alice_trt_gpt_create_checkpoint(
+    const AliceTrtModel* encoder, const AliceTrtModel* step, char* error,
+    size_t error_capacity);
+ALICE_TRT_EXPORT void* alice_trt_checkpoint_create(
+    const AliceTrtModel* model, char* error, size_t error_capacity);
+ALICE_TRT_EXPORT int32_t alice_trt_checkpoint_run(
+    void* handle, const AliceTrtTensor* inputs, size_t input_count,
+    AliceTrtTensor* outputs, size_t output_count, char* error, size_t error_capacity);
+ALICE_TRT_EXPORT void alice_trt_checkpoint_destroy(void* handle);
+
 struct AliceTrtInput {
   const char* name;
   const void* data;

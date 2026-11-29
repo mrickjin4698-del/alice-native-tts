@@ -7,6 +7,8 @@ use std::{
     ptr::NonNull,
 };
 
+#[cfg(feature = "raw-checkpoint")]
+pub(crate) mod checkpoint;
 pub(crate) mod graph;
 
 const TOPK_CAPACITY: usize = 256;
@@ -55,6 +57,8 @@ unsafe extern "C" {
 
 pub(crate) struct NativeTrtGpt {
     handle: NonNull<std::ffi::c_void>,
+    trace_encoder: bool,
+    trace_step: bool,
 }
 
 impl NativeTrtGpt {
@@ -104,7 +108,11 @@ impl NativeTrtGpt {
             )
         };
         let handle = NonNull::new(handle).ok_or_else(|| ffi_error(&error))?;
-        Ok(Self { handle })
+        Ok(Self {
+            handle,
+            trace_encoder: false,
+            trace_step: false,
+        })
     }
 
     pub(crate) fn run_encoder(
@@ -144,6 +152,9 @@ impl NativeTrtGpt {
         validate_topk_count(count)?;
         values.truncate(count);
         indices.truncate(count);
+        if std::mem::take(&mut self.trace_encoder) {
+            eprintln!("[alice-tts] TensorRT executed gpt_encoder");
+        }
         Ok((values, indices, x_length, y_length))
     }
 
@@ -175,6 +186,9 @@ impl NativeTrtGpt {
         validate_topk_count(count)?;
         values.truncate(count);
         indices.truncate(count);
+        if std::mem::take(&mut self.trace_step) {
+            eprintln!("[alice-tts] TensorRT executed gpt_step");
+        }
         Ok((values, indices))
     }
 

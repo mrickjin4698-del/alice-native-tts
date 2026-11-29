@@ -1,4 +1,5 @@
 //! v2Pro latent overlap and SOLA stitching, independent for each utterance.
+use crate::tensor_session::{TensorOutputs, TensorSession};
 use crate::{
     check,
     inference::{tf, ti},
@@ -6,9 +7,10 @@ use crate::{
     profiling::{ProfileCollector, ProfilePhase},
     Result,
 };
+#[cfg(feature = "r1-cuda-ep")]
+use ort::session::Session;
 use ort::{
     memory::Allocator,
-    session::{Session, SessionOutputs},
     value::{DynValue, Tensor},
 };
 #[cfg(feature = "r1-cuda-ep")]
@@ -102,7 +104,7 @@ fn bind_cuda_vits_cpu_outputs(binding: &mut IoBinding) -> Result<()> {
     Ok(())
 }
 
-fn validate_streaming_outputs(outputs: &SessionOutputs<'_>, result_tokens: usize) -> Result<usize> {
+fn validate_streaming_outputs(outputs: &TensorOutputs<'_>, result_tokens: usize) -> Result<usize> {
     let (shape, latent) = outputs
         .get("latent")
         .ok_or_else(|| invalid("missing streaming latent output"))?
@@ -125,7 +127,7 @@ fn validate_streaming_outputs(outputs: &SessionOutputs<'_>, result_tokens: usize
 }
 
 fn copy_streaming_outputs(
-    outputs: &SessionOutputs<'_>,
+    outputs: &TensorOutputs<'_>,
     overlap_tokens: usize,
 ) -> Result<(Vec<f32>, Vec<f32>)> {
     let (_, latent) = outputs
@@ -187,7 +189,7 @@ impl StreamDecoder {
 
     pub fn decode(
         &mut self,
-        session: &mut Session,
+        session: &mut TensorSession,
         tokens: &[i64],
         phones: &[i64],
         spec: &DynValue,
@@ -281,6 +283,7 @@ impl StreamDecoder {
             device_sync_ns,
             vits_output_ns,
         ) = if cuda_vits {
+            let session = session.ort_mut()?;
             if self.cuda_io_binding.is_none() {
                 self.cuda_io_binding = Some(new_cuda_vits_binding(session, spec, sv, text_seq)?);
             }
@@ -295,7 +298,7 @@ impl StreamDecoder {
             let (out, vits_run_ns) = measure_profiled(profile, ProfilePhase::VitsRun, || {
                 #[cfg(windows)]
                 let _range = crate::nvtx::Range::push(b"alice_vits_stream\0");
-                Ok(session.run_binding(binding)?)
+                Ok(TensorOutputs::Ort(session.run_binding(binding)?))
             })?;
             let (_, device_sync_ns) = measure_profiled(profile, ProfilePhase::DeviceSync, || {
                 binding.synchronize_outputs()?;

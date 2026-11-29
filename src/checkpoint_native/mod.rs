@@ -14,7 +14,6 @@ use std::path::Path;
 use weights::{Component, Weights};
 
 const ONNX_FLOAT: i32 = 1;
-#[cfg(feature = "r1-cuda-ep")]
 const ONNX_FLOAT16: i32 = 10;
 const ONNX_EXTERNAL: i32 = 1;
 
@@ -68,6 +67,17 @@ struct TensorProto {
     data_location: i32,
 }
 
+pub(crate) enum ParameterData {
+    F32(Vec<f32>),
+    F16(Vec<half::f16>),
+}
+
+pub(crate) struct Initializer {
+    pub(crate) name: String,
+    dims: Vec<usize>,
+    pub(crate) data: ParameterData,
+}
+
 pub(crate) struct VoiceGraphs {
     gpt: Weights,
     sovits: Weights,
@@ -83,10 +93,10 @@ impl VoiceGraphs {
         precision: NativePrecision,
         cancel: &impl Fn() -> bool,
     ) -> Result<Self> {
-        #[cfg(not(feature = "r1-cuda-ep"))]
+        #[cfg(not(any(feature = "r1-cuda-ep", feature = "r2-trt-native")))]
         if precision == NativePrecision::Fp16 {
             return Err(invalid(
-                "native_precision fp16 requires the r1-cuda-ep feature",
+                "native_precision fp16 requires a CUDA or native TensorRT build",
             ));
         }
         check(cancel)?;
@@ -112,6 +122,25 @@ impl VoiceGraphs {
         mut builder: SessionBuilder,
         cancel: &impl Fn() -> bool,
     ) -> Result<Session> {
+        let (graph, initializers) = self.initializers(name, cancel)?;
+        for tensor in initializers {
+            check(cancel)?;
+            let weight = match tensor.data {
+                ParameterData::F32(values) => Tensor::from_array((tensor.dims, values))?.into_dyn(),
+                ParameterData::F16(values) => Tensor::from_array((tensor.dims, values))?.into_dyn(),
+            };
+            builder = builder
+                .with_external_initializer(&tensor.name, weight)
+                .map_err(|error| invalid(format!("{name}: {error}")))?;
+        }
+        Ok(builder.commit_from_memory(graph)?)
+    }
+
+    pub(crate) fn initializers(
+        &mut self,
+        name: &str,
+        cancel: &impl Fn() -> bool,
+    ) -> Result<(&'static [u8], Vec<Initializer>)> {
         let (graph, weights, prefix) = match name {
             "gpt_encoder" => (
                 include_bytes!("graphs/gpt_encoder.onnx").as_slice(),
@@ -128,6 +157,18 @@ impl VoiceGraphs {
                 &mut self.sovits,
                 "vq_model.",
             ),
+            #[cfg(feature = "r2-trt-native")]
+            "sovits_features" => (
+                include_bytes!("graphs/sovits_plus_trt_features.onnx").as_slice(),
+                &mut self.sovits,
+                "model.",
+            ),
+            #[cfg(feature = "r2-trt-native")]
+            "sovits_decode" => (
+                include_bytes!("graphs/sovits_plus_trt_decode.onnx").as_slice(),
+                &mut self.sovits,
+                "model.",
+            ),
             "sovits_stream" => (
                 if self.family == ModelFamily::V2ProPlus {
                     include_bytes!("graphs/sovits_plus_stream.onnx").as_slice()
@@ -139,13 +180,20 @@ impl VoiceGraphs {
             ),
             _ => return Err(invalid(format!("no native checkpoint graph for {name}"))),
         };
-        #[cfg(feature = "r1-cuda-ep")]
         let graph = match (self.precision, name) {
             (NativePrecision::Fp16, "gpt_encoder") => {
                 include_bytes!("graphs/gpt_encoder_fp16.onnx").as_slice()
             }
             (NativePrecision::Fp16, "gpt_step") => {
                 include_bytes!("graphs/gpt_step_fp16.onnx").as_slice()
+            }
+            #[cfg(feature = "r2-trt-native")]
+            (NativePrecision::Fp16, "sovits_features") => {
+                include_bytes!("graphs/sovits_plus_trt_features_fp16.onnx").as_slice()
+            }
+            #[cfg(feature = "r2-trt-native")]
+            (NativePrecision::Fp16, "sovits_decode") => {
+                include_bytes!("graphs/sovits_plus_trt_decode_fp16.onnx").as_slice()
             }
             (NativePrecision::Fp16, "sovits_stream") => {
                 if self.family == ModelFamily::V2ProPlus {
@@ -161,6 +209,7 @@ impl VoiceGraphs {
         let model = model
             .graph
             .ok_or_else(|| invalid("embedded model graph is missing"))?;
+        let mut initializers = Vec::new();
         for tensor in model
             .initializer
             .into_iter()
@@ -177,33 +226,21 @@ impl VoiceGraphs {
                 .map(usize::try_from)
                 .collect::<std::result::Result<_, _>>()
                 .map_err(|_| invalid("embedded graph contains an invalid weight shape"))?;
-            let weight = match tensor.data_type {
-                ONNX_FLOAT => {
-                    let values = weights.read(key, &dims)?;
-                    Tensor::from_array((dims, values))?.into_dyn()
-                }
-                #[cfg(feature = "r1-cuda-ep")]
-                ONNX_FLOAT16 => {
-                    let values: Vec<_> = weights
-                        .read(key, &dims)?
-                        .into_iter()
-                        .map(half::f16::from_f32)
-                        .collect();
-                    if values.iter().any(|value| !value.is_finite()) {
-                        return Err(invalid(format!("checkpoint tensor {key} overflows fp16")));
-                    }
-                    Tensor::from_array((dims, values))?.into_dyn()
-                }
+            let data = match tensor.data_type {
+                ONNX_FLOAT => ParameterData::F32(weights.read(key, &dims)?),
+                ONNX_FLOAT16 => ParameterData::F16(weights.read_half(key, &dims)?),
                 _ => {
                     return Err(invalid(
                         "embedded graph has an unsupported checkpoint tensor type",
                     ))
                 }
             };
-            builder = builder
-                .with_external_initializer(&tensor.name, weight)
-                .map_err(|error| invalid(format!("{name}: {error}")))?;
+            initializers.push(Initializer {
+                name: tensor.name,
+                dims,
+                data,
+            });
         }
-        Ok(builder.commit_from_memory(graph)?)
+        Ok((graph, initializers))
     }
 }

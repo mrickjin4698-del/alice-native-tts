@@ -137,7 +137,7 @@ Nsight trace 中，VITS 区间总耗时从 5.24 秒降到 1.65 秒，设备同�
 Windows 上的兼容 ONNX 模型包可以选择 DirectML。ORT TensorRT EP 使用
 `r1-tensorrt-ep`，Windows x64 原生 TensorRT 11 GPT 使用 `r2-trt-native`，
 搭配 CUDA 声码器可用 `r2-trt-native-cuda-vits`。
-[原生 TensorRT 配置](docs/performance-r2.1.md) · [CUDA 声码器](docs/performance-r2.2.md) · [CUDA 文本前端](docs/performance-r2.3.md)
+[原生 TensorRT 配置](docs/performance-r2.1.md) · [v2ProPlus 直读与全阶段 TensorRT](docs/native-v2proplus-tensorrt.md) · [CUDA 声码器](docs/performance-r2.2.md) · [CUDA 文本前端](docs/performance-r2.3.md)
 
 <details>
 <summary>从宿主传入 TensorRT GPT 的 KV 长度</summary>

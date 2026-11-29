@@ -145,7 +145,7 @@ reference audio separately. ABI-1 token streaming needs its own
 DirectML is available on Windows for compatible ONNX packs. The ORT TensorRT EP
 uses `r1-tensorrt-ep`. Native TensorRT 11 GPT on Windows x64 uses `r2-trt-native`,
 with `r2-trt-native-cuda-vits` for the optional CUDA vocoder.
-[Native TensorRT setup](docs/performance-r2.1.md) · [CUDA vocoder](docs/performance-r2.2.md) · [CUDA text frontend](docs/performance-r2.3.md)
+[Native TensorRT setup](docs/performance-r2.1.md) · [Original v2ProPlus checkpoint with full TensorRT](docs/native-v2proplus-tensorrt.md) · [CUDA vocoder](docs/performance-r2.2.md) · [CUDA text frontend](docs/performance-r2.3.md)
 
 <details>
 <summary>Native TensorRT GPT with a host active-length input</summary>

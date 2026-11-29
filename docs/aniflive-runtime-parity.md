@@ -4,7 +4,7 @@
 
 | 能力 | Alice 实验分支 | 仍有差距 |
 | --- | --- | --- |
-| v2ProPlus | Rust 读取原始 `.ckpt` 和 `.pth`。Windows CPU 和 CUDA 通过实际出音测试。FP32 默认，CUDA FP16 可选 | AnifLive 的 v2ProPlus TensorRT 11 全阶段执行与其公开延迟 |
+| v2ProPlus | Rust 读取原始 `.ckpt` 和 `.pth`。Windows CPU 和 CUDA 通过实际出音测试。FP32 默认，CUDA FP16 可选 | 现已加入 [全阶段 TensorRT](native-v2proplus-tensorrt.md)。内存构建引擎仍需等待，延迟对照见新报告 |
 | V5 | Turbo 和 Dev 使用 ABI-2。Turbo 的 TensorRT 首窗和 ORT CUDA 均通过 HTTP 端到端测试 | V5 ORT CUDA 的整段耗时和播放连续性 |
 | 五种语言 | 普通话、英语、粤语、日语、韩语均在直读 v2ProPlus 和原生 V5 Turbo 上实际合成。可选的 GPT-SoVITS 分词提供粤语、日语、韩语 | 三种语言的纯 Rust 分词、直读模型三种语言的参考转写 |
 | HTTP、增量合成与集成 | WAV、HTTP PCM、模型/声音发现、切换和回滚、按请求 ID 取消、WebSocket 追加/刷新/结束/取消。同步和异步 Python 客户端与本地试听页 | 更完整的第三方接口兼容和流式策略 |

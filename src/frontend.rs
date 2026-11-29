@@ -2,14 +2,14 @@ pub mod normalize;
 use normalize::normalize;
 mod pinyin;
 use crate::profiling::{ProfileCollector, ProfilePhase};
+use crate::tensor_session::TensorSession;
 use crate::{
     check,
-    inference::{open_on, tf, ti},
+    inference::{tf, ti},
     invalid,
     session::phonemizer::Phonemizer,
     Backend, Result,
 };
-use ort::session::Session;
 use serde::Deserialize;
 use std::{
     collections::{HashMap, VecDeque},
@@ -159,8 +159,8 @@ struct EnglishModel {
 
 /// The exported BERT expects Chinese character features; English features are zero.
 pub(crate) struct Frontend {
-    bert: Session,
-    g2pw: Session,
+    bert: TensorSession,
+    g2pw: TensorSession,
     tokenizer: Tokenizer,
     mono: HashMap<char, Mono>,
     poly: HashMap<char, Poly>,
@@ -182,6 +182,10 @@ pub(crate) struct Frontend {
 
 impl Frontend {
     pub fn load(dir: &Path, backend: Backend) -> Result<Self> {
+        Self::load_graphs(dir, backend, false)
+    }
+
+    pub(crate) fn load_graphs(dir: &Path, backend: Backend, full_trt: bool) -> Result<Self> {
         let config: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
         let symbols = serde_json::from_value(
@@ -232,8 +236,8 @@ impl Frontend {
         let bert_backend =
             frontend_graph_backend("ALICE_NATIVE_TTS_FRONTEND_BERT_BACKEND", backend)?;
         Ok(Self {
-            bert: open_on(dir, "bert", bert_backend)?,
-            g2pw: open_on(dir, "g2pw", g2pw_backend)?,
+            bert: TensorSession::shared(dir, "bert", bert_backend, full_trt)?,
+            g2pw: TensorSession::shared(dir, "g2pw", g2pw_backend, full_trt)?,
             tokenizer: Tokenizer::from_bytes(include_bytes!("frontend/g2pw_tokenizer.json"))
                 .map_err(|e| invalid(e.to_string()))?,
             mono: serde_json::from_str(include_str!("frontend/dict_mono_chars.json"))?,
@@ -260,10 +264,11 @@ impl Frontend {
                 g2pw_backend: backend_cache_tag(g2pw_backend),
                 bert_backend: backend_cache_tag(bert_backend),
             },
-            parallel_frontend: std::env::var("ALICE_NATIVE_TTS_FRONTEND_PARALLEL")
-                .ok()
-                .as_deref()
-                == Some("1"),
+            parallel_frontend: !full_trt
+                && std::env::var("ALICE_NATIVE_TTS_FRONTEND_PARALLEL")
+                    .ok()
+                    .as_deref()
+                    == Some("1"),
             phonemizer: None,
             override_language: None,
         })
@@ -271,10 +276,10 @@ impl Frontend {
 
     #[cfg(feature = "r0-profiling")]
     pub(crate) fn finish_ort_profiling(&mut self) -> Result<Vec<std::path::PathBuf>> {
-        Ok(vec![
-            self.bert.end_profiling()?.into(),
-            self.g2pw.end_profiling()?.into(),
-        ])
+        Ok([self.bert.end_profiling()?, self.g2pw.end_profiling()?]
+            .into_iter()
+            .flatten()
+            .collect())
     }
 
     fn phone(&self, s: &str) -> Result<i64> {
@@ -536,9 +541,10 @@ impl Frontend {
         check(cancel)?;
 
         let parallel_started = std::time::Instant::now();
+        let bert_session = self.bert.ort_mut()?;
+        let g2pw_session = self.g2pw.ort_mut()?;
         let (g2pw_started, g2pw_ended, g2pw_result, bert_started, bert_ended, bert_result) =
             std::thread::scope(|scope| {
-                let bert_session = &mut self.bert;
                 let bert_handle = scope.spawn(move || {
                     let started = std::time::Instant::now();
                     let result = (|| {
@@ -559,7 +565,6 @@ impl Frontend {
                     (started, std::time::Instant::now(), result)
                 });
 
-                let g2pw_session = &mut self.g2pw;
                 let labels_len = self.labels.len();
                 let g2pw_started = std::time::Instant::now();
                 let mut g2pw_result = Ok(Vec::<(usize, usize)>::new());

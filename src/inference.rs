@@ -3,6 +3,7 @@ use crate::native_trt::NativeTrtGpt;
 #[cfg(feature = "raw-checkpoint")]
 use crate::session::ModelFamily;
 use crate::session::ReferenceProfile;
+use crate::tensor_session::TensorSession;
 use crate::{
     audio, check,
     frontend::Frontend,
@@ -167,20 +168,17 @@ pub(crate) fn tf(shape: impl Into<Vec<usize>>, data: Vec<f32>) -> Result<Tensor<
 pub(crate) fn ti(shape: impl Into<Vec<usize>>, data: Vec<i64>) -> Result<Tensor<i64>> {
     Ok(Tensor::from_array((shape.into(), data))?)
 }
-pub(crate) fn open(dir: &Path, name: &str) -> Result<Session> {
-    open_on(dir, name, Backend::Cpu)
-}
 pub(crate) fn open_on(dir: &Path, name: &str, backend: Backend) -> Result<Session> {
     open_path(&dir.join(format!("{name}.onnx")), name, backend)
 }
 
 // Experimental bounded cache: one extra session dedicated to the ordinary
 // 24-token first chunk. Models, tensor shapes and audio output stay unchanged.
-fn open_first_vits(
+fn open_first_vits<T>(
     streaming: bool,
     backend: Backend,
-    open: impl FnOnce() -> Result<Session>,
-) -> Result<Option<Session>> {
+    open: impl FnOnce() -> Result<T>,
+) -> Result<Option<T>> {
     #[cfg(feature = "r1-cuda-ep")]
     if streaming
         && backend == Backend::Cuda
@@ -1108,8 +1106,9 @@ pub struct NativeTts {
     #[cfg(feature = "r1-cuda-ep")]
     step_init: Option<Session>,
     step_cache_layout: GptStepCacheLayout,
-    sovits: Session,
-    first_sovits: Option<Session>,
+    sovits: TensorSession,
+    first_sovits: Option<TensorSession>,
+    full_trt: bool,
     reference: Conditioning,
     selected_reference: String,
     alternate_references: BTreeMap<String, Conditioning>,
@@ -1130,10 +1129,10 @@ struct Conditioning {
 }
 
 struct ReferenceSessions {
-    ssl: Session,
-    vq: Session,
-    spectrogram: Session,
-    speaker: Session,
+    ssl: TensorSession,
+    vq: TensorSession,
+    spectrogram: TensorSession,
+    speaker: TensorSession,
 }
 
 impl ReferenceSessions {
@@ -1158,7 +1157,7 @@ impl ReferenceSessions {
         let mut ssl = self
             .ssl
             .run(ort::inputs! {"audio" => tf(vec![1, padded.len()], padded)?})?;
-        let content = take(&mut ssl, "last_hidden_state")?;
+        let content = ssl.take("last_hidden_state")?;
         drop(trace);
         check(cancel)?;
         let trace = LoadTrace::begin("reference_vq_inference");
@@ -1175,21 +1174,17 @@ impl ReferenceSessions {
         let prompts = ti(vec![1, prompt_tokens], prompt_ids.clone())?;
         drop(trace);
         let trace = LoadTrace::begin("reference_spectrogram_inference");
-        let spec = take(
-            &mut self
-                .spectrogram
-                .run(ort::inputs! {"audio" => tf(vec![1, wav32.len()], wav32)?})?,
-            "spectrogram",
-        )?;
+        let spec = self
+            .spectrogram
+            .run(ort::inputs! {"audio" => tf(vec![1, wav32.len()], wav32)?})?
+            .take("spectrogram")?;
         drop(trace);
         check(cancel)?;
         let trace = LoadTrace::begin("reference_speaker_inference");
-        let sv = take(
-            &mut self
-                .speaker
-                .run(ort::inputs! {"audio" => tf(vec![1, wav16.len()], wav16)?})?,
-            "sv_embedding",
-        )?;
+        let sv = self
+            .speaker
+            .run(ort::inputs! {"audio" => tf(vec![1, wav16.len()], wav16)?})?
+            .take("sv_embedding")?;
         drop(trace);
         Ok(Conditioning {
             prompts,
@@ -1227,6 +1222,37 @@ impl VoiceSource {
                 })
             }
         }
+    }
+
+    fn open_acoustic(
+        &mut self,
+        dir: &Path,
+        name: &str,
+        backend: Backend,
+        full_trt: bool,
+        cancel: &impl Fn() -> bool,
+    ) -> Result<TensorSession> {
+        if full_trt {
+            #[cfg(all(feature = "raw-checkpoint", feature = "r2-trt-native"))]
+            if let Self::Checkpoint(graphs) = self {
+                use crate::native_trt::checkpoint::{Graph, Stage, Vits};
+                return match name {
+                    "vq_encoder" => Ok(TensorSession::TensorRt(Box::new(Graph::checkpoint(
+                        graphs,
+                        Stage::Vq,
+                        cancel,
+                    )?))),
+                    "sovits_stream" => Ok(TensorSession::TensorRtVits(Box::new(Vits::load(
+                        graphs, cancel,
+                    )?))),
+                    _ => Err(invalid(format!(
+                        "unsupported TensorRT acoustic graph {name}"
+                    ))),
+                };
+            }
+            return Err(invalid("full TensorRT requires raw checkpoint graphs"));
+        }
+        Ok(self.open(dir, name, backend, cancel)?.into())
     }
 
     fn open_step(
@@ -1353,11 +1379,18 @@ impl NativeTts {
         let native_trt_enabled = config.backend == Backend::TensorRtNative;
         #[cfg(not(feature = "r2-trt-native"))]
         let native_trt_enabled = false;
+        #[cfg(all(feature = "raw-checkpoint", feature = "r2-trt-native"))]
+        let full_trt = native_trt_enabled && matches!(&voice, VoiceSource::Checkpoint(_));
+        #[cfg(not(all(feature = "raw-checkpoint", feature = "r2-trt-native")))]
+        let full_trt = false;
         let cuda_vits = cuda_vits_requested(config.backend);
         #[cfg(all(feature = "raw-checkpoint", feature = "r1-cuda-ep"))]
         let cuda_vits = cuda_vits
             || (matches!(&voice, VoiceSource::Checkpoint(_)) && config.backend == Backend::Cuda);
-        let vocoder_backend = if cuda_vits && config.streaming {
+        let cuda_vits = cuda_vits && !full_trt;
+        let vocoder_backend = if full_trt {
+            config.backend
+        } else if cuda_vits && config.streaming {
             #[cfg(feature = "r1-cuda-ep")]
             {
                 Backend::Cuda
@@ -1370,15 +1403,15 @@ impl NativeTts {
             frontend_backend
         };
         let _trace = LoadTrace::begin("frontend_session_load");
-        let mut frontend = Frontend::load(dir, frontend_session_backend)?;
+        let mut frontend = Frontend::load_graphs(dir, frontend_session_backend, full_trt)?;
         drop(_trace);
         check(cancel)?;
         let trace = LoadTrace::begin("reference_cpu_session_load");
         let mut reference_sessions = ReferenceSessions {
-            ssl: open(dir, "ssl")?,
-            vq: voice.open(dir, "vq_encoder", Backend::Cpu, cancel)?,
-            spectrogram: open(dir, "spectrogram")?,
-            speaker: open(dir, "sv_embedding")?,
+            ssl: TensorSession::shared(dir, "ssl", Backend::Cpu, full_trt)?,
+            vq: voice.open_acoustic(dir, "vq_encoder", Backend::Cpu, full_trt, cancel)?,
+            spectrogram: TensorSession::shared(dir, "spectrogram", Backend::Cpu, full_trt)?,
+            speaker: TensorSession::shared(dir, "sv_embedding", Backend::Cpu, full_trt)?,
         };
         drop(trace);
         let reference =
@@ -1395,7 +1428,11 @@ impl NativeTts {
         let native_trt_gpt = if native_trt_enabled {
             check(cancel)?;
             let _trace = LoadTrace::begin("native_tensorrt_gpt_load");
-            let runner = NativeTrtGpt::load(dir)?;
+            let runner = match &mut voice {
+                VoiceSource::Pack => NativeTrtGpt::load(dir)?,
+                #[cfg(feature = "raw-checkpoint")]
+                VoiceSource::Checkpoint(graphs) => NativeTrtGpt::checkpoint(graphs, cancel)?,
+            };
             drop(_trace);
             Some(runner)
         } else {
@@ -1478,7 +1515,7 @@ impl NativeTts {
         drop(_trace);
         check(cancel)?;
         let _trace = LoadTrace::begin("vits_session_load");
-        let sovits = voice.open(
+        let sovits = voice.open_acoustic(
             dir,
             if config.streaming {
                 "sovits_stream"
@@ -1486,12 +1523,13 @@ impl NativeTts {
                 "sovits"
             },
             vocoder_backend,
+            full_trt,
             cancel,
         )?;
         drop(_trace);
         check(cancel)?;
         let first_sovits = open_first_vits(config.streaming, vocoder_backend, || {
-            voice.open(dir, "sovits_stream", vocoder_backend, cancel)
+            voice.open_acoustic(dir, "sovits_stream", vocoder_backend, full_trt, cancel)
         })?;
         check(cancel)?;
         Ok(Self {
@@ -1515,6 +1553,7 @@ impl NativeTts {
             step_cache_layout,
             sovits,
             first_sovits,
+            full_trt,
             reference,
             selected_reference: "default".into(),
             alternate_references,
@@ -1567,9 +1606,9 @@ impl NativeTts {
         if let Some(step_init) = self.step_init.as_mut() {
             paths.push(PathBuf::from(step_init.end_profiling()?));
         }
-        paths.push(PathBuf::from(self.sovits.end_profiling()?));
+        paths.extend(self.sovits.end_profiling()?);
         if let Some(first) = self.first_sovits.as_mut() {
-            paths.push(PathBuf::from(first.end_profiling()?));
+            paths.extend(first.end_profiling()?);
         }
         paths.extend(self.frontend.finish_ort_profiling()?);
         self.ort_profiling = false;
@@ -1579,6 +1618,9 @@ impl NativeTts {
     /// Change only the vocoder. Keep GPT, frontend and reference tensors;
     /// failed/cancelled preparation leaves the original decoder usable.
     pub fn set_streaming(&mut self, enabled: bool, cancel: &impl Fn() -> bool) -> Result<()> {
+        if self.full_trt && enabled != self.streaming {
+            return Err(invalid("TensorRT checkpoint uses the streaming VITS graph"));
+        }
         check(cancel)?;
         if enabled == self.streaming {
             return Ok(());
@@ -1608,8 +1650,8 @@ impl NativeTts {
             open_on(&self.model_dir, "sovits_stream", next_backend)
         })?;
         check(cancel)?;
-        self.sovits = next;
-        self.first_sovits = next_first;
+        self.sovits = next.into();
+        self.first_sovits = next_first.map(TensorSession::from);
         self.vocoder_backend = next_backend;
         self.streaming = enabled;
         self.warmed = false;

@@ -145,7 +145,7 @@ cargo build --locked --release --features raw-checkpoint,server --bin alice-tts
 v2Pro 和 v2ProPlus 架构的 PyTorch ZIP checkpoint，包含使用 `05` 和 `06` 版本标记的 SoVITS 权重。
 v2ProPlus 使用 `"family": "v2ProPlus"`，可复用相同的共享前端资源。
 执行合成直接使用原文件，无需先导出声线模型或启动 Python。
-`synthesize`、`worker`、HTTP 与 WebSocket 均可选择 CPU 或 CUDA。
+`synthesize`、`worker`、HTTP 与 WebSocket 均可选择 CPU 或 CUDA。v2ProPlus 还支持 `--device tensor_rt_native`，从原始文件绑定权重并在内存中构建全部 TensorRT 推理引擎。[配置与实测](native-v2proplus-tensorrt.md)
 
 #### CUDA 直读
 

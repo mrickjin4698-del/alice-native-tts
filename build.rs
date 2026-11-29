@@ -3,6 +3,7 @@ use std::{env, path::PathBuf};
 fn main() {
     println!("cargo:rerun-if-changed=native/trt_gpt.cpp");
     println!("cargo:rerun-if-changed=native/trt_gpt.h");
+    println!("cargo:rerun-if-changed=native/trt_checkpoint.inl");
     println!("cargo:rerun-if-env-changed=ALICE_TRT_HOME");
     println!("cargo:rerun-if-env-changed=ALICE_CUDA_HOME");
     println!("cargo:rerun-if-env-changed=ALICE_CUDA_NVCC_HOME");

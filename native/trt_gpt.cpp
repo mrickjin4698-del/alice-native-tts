@@ -16,6 +16,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #ifdef _WIN32
@@ -128,11 +129,13 @@ class PinnedBuffer {
     if (pointer_) cudaFreeHost(pointer_);
   }
   void allocate(size_t bytes) {
-    if (pointer_) cudaFreeHost(pointer_);
     if (bytes == 0) fail("TensorRT pinned buffer cannot be empty");
-    bytes_ = bytes;
-    check_cuda(cudaHostAlloc(&pointer_, bytes_, cudaHostAllocPortable),
+    if (pointer_) cudaFreeHost(pointer_);
+    pointer_ = nullptr;
+    bytes_ = 0;
+    check_cuda(cudaHostAlloc(&pointer_, bytes, cudaHostAllocPortable),
                "cudaHostAlloc");
+    bytes_ = bytes;
   }
   void* get() const noexcept { return pointer_; }
   size_t size() const noexcept { return bytes_; }
@@ -380,6 +383,8 @@ EngineContext load_or_build_engine(std::filesystem::path const& onnx_path,
   return result;
 }
 
+#include "trt_checkpoint.inl"
+
 class GptRunner {
  public:
   GptRunner(std::filesystem::path encoder_onnx,
@@ -389,6 +394,17 @@ class GptRunner {
     check_cuda(cudaSetDevice(0), "cudaSetDevice");
     encoder_ = load_or_build_engine(encoder_onnx, encoder_plan);
     step_ = load_or_build_engine(step_onnx, step_plan);
+    initialize();
+  }
+
+  GptRunner(AliceTrtModel const& encoder, AliceTrtModel const& step) {
+    encoder_ = build_checkpoint_engine(encoder);
+    step_ = build_checkpoint_engine(step);
+    initialize();
+  }
+
+ private:
+  void initialize() {
     stream_ = std::make_unique<CudaStream>();
     prepare_encoder_context();
     prepare_step_context();
@@ -408,6 +424,7 @@ class GptRunner {
     }
   }
 
+ public:
   void run_encoder(int64_t const* phoneme_ids, size_t phoneme_count,
                    int64_t const* prompt_ids, size_t prompt_count,
                    float const* bert_features, size_t bert_feature_count,
@@ -1015,6 +1032,40 @@ void alice_trt_gpt_reset(void* handle) {
 
 void alice_trt_gpt_destroy(void* handle) {
   delete static_cast<GptRunner*>(handle);
+}
+
+void* alice_trt_gpt_create_checkpoint(AliceTrtModel const* encoder,
+                                      AliceTrtModel const* step, char* error,
+                                      size_t error_capacity) {
+  std::unique_ptr<GptRunner> runner;
+  auto status = guard([&] {
+    if (!encoder || !step) fail("missing TensorRT checkpoint GPT topology");
+    runner = std::make_unique<GptRunner>(*encoder, *step);
+  }, error, error_capacity);
+  return status == 0 ? runner.release() : nullptr;
+}
+
+void* alice_trt_checkpoint_create(AliceTrtModel const* model, char* error,
+                                 size_t error_capacity) {
+  std::unique_ptr<CheckpointRunner> runner;
+  auto status = guard([&] {
+    if (!model) fail("missing TensorRT checkpoint topology");
+    runner = std::make_unique<CheckpointRunner>(*model);
+  }, error, error_capacity);
+  return status == 0 ? runner.release() : nullptr;
+}
+
+int32_t alice_trt_checkpoint_run(void* handle, AliceTrtTensor const* inputs,
+                                size_t input_count, AliceTrtTensor* outputs,
+                                size_t output_count, char* error, size_t error_capacity) {
+  return guard([&] {
+    if (!handle) fail("missing TensorRT checkpoint engine");
+    static_cast<CheckpointRunner*>(handle)->run(inputs, input_count, outputs, output_count);
+  }, error, error_capacity);
+}
+
+void alice_trt_checkpoint_destroy(void* handle) {
+  delete static_cast<CheckpointRunner*>(handle);
 }
 
 void* alice_trt_graph_load(char const* plan, char* error, size_t error_capacity) {

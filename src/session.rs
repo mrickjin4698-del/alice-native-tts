@@ -437,8 +437,19 @@ impl Session {
             )),
             #[cfg(feature = "raw-checkpoint")]
             ModelSource::NativeCheckpoint(assets, manifest) => {
-                if !matches!(options.device, Device::Cpu | Device::Cuda) {
-                    return Err(invalid("direct checkpoint inference supports CPU or CUDA"));
+                if !matches!(
+                    options.device,
+                    Device::Cpu | Device::Cuda | Device::TensorRtNative
+                ) {
+                    return Err(invalid(
+                        "direct checkpoint inference supports CPU, CUDA or native TensorRT",
+                    ));
+                }
+                if options.device == Device::TensorRtNative && info.family != ModelFamily::V2ProPlus
+                {
+                    return Err(invalid(
+                        "full TensorRT direct checkpoint inference requires v2ProPlus",
+                    ));
                 }
                 let CheckpointManifest {
                     gpt,
@@ -450,8 +461,12 @@ impl Session {
                     ..
                 } = *manifest;
                 let precision = native_precision.unwrap_or_default();
-                if precision == NativePrecision::Fp16 && options.device != Device::Cuda {
-                    return Err(invalid("native_precision fp16 requires --device cuda"));
+                if precision == NativePrecision::Fp16
+                    && !matches!(options.device, Device::Cuda | Device::TensorRtNative)
+                {
+                    return Err(invalid(
+                        "native_precision fp16 requires CUDA or native TensorRT",
+                    ));
                 }
                 let config = Config {
                     model_dir: assets,

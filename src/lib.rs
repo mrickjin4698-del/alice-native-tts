@@ -13,6 +13,7 @@ mod nvtx;
 pub mod profiling;
 pub mod session;
 mod streaming;
+mod tensor_session;
 pub use frontend::normalize::normalize as normalize_text;
 pub use inference::{ChunkInfo, NativeTts, SynthesisTimings};
 #[cfg(feature = "r0-profiling")]

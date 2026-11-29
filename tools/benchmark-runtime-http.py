@@ -9,6 +9,7 @@ import math
 from pathlib import Path
 import sys
 import time
+import wave
 from urllib.parse import urlsplit
 
 
@@ -34,7 +35,7 @@ def audible_sample(pcm, rate):
     raise ValueError("speech output has no active 10 ms frame at -45 dBFS")
 
 
-def request(connection, route, payload, prebuffer_ms):
+def request(connection, route, payload, prebuffer_ms, wav_path=None):
     start = time.perf_counter()
     connection.request("POST", route, payload, {"Content-Type": "application/json"})
     response = connection.getresponse()
@@ -69,6 +70,10 @@ def request(connection, route, payload, prebuffer_ms):
             underrun = max(underrun, stamp - end)
             end = max(stamp, end) + (tail - head) * 1000 / rate
     duration = len(pcm) / rate
+    if wav_path is not None:
+        with wave.open(str(wav_path), "wb") as wav:
+            wav.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+            wav.writeframes(audio)
     return {
         "first_pcm_ms": first,
         "audible_ms": max(arrival, first + audible * 1000 / rate),
@@ -91,6 +96,7 @@ def main():
     parser.add_argument("--runs", type=int, default=30)
     parser.add_argument("--prebuffer-ms", type=float, default=20)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--wav", type=Path, help="Save PCM from the first measured response")
     args = parser.parse_args()
     if args.runs <= 0 or args.warmups < 0 or args.prebuffer_ms < 0:
         parser.error("runs must be positive and warmups and prebuffer nonnegative")
@@ -113,7 +119,8 @@ def main():
         model = json.loads(response.read())
         for _ in range(args.warmups):
             request(connection, route, payload, args.prebuffer_ms)
-        rows = [request(connection, route, payload, args.prebuffer_ms) for _ in range(args.runs)]
+        rows = [request(connection, route, payload, args.prebuffer_ms, args.wav)]
+        rows.extend(request(connection, route, payload, args.prebuffer_ms) for _ in range(args.runs - 1))
     finally:
         connection.close()
 
