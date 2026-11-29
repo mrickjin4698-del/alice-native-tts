@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Alice TTS</title>
+  <link rel="stylesheet" href="/ui/style.css">
+  <script defer src="/ui/app.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Alice TTS</h1>
+      <p id="active" aria-live="polite">Connecting to the runtime…</p>
+    </header>
+    <section aria-labelledby="model-heading">
+      <h2 id="model-heading">Model and voice</h2>
+      <div class="fields">
+        <label>Model <select id="model"></select></label>
+        <label>Voice <select id="voice"></select></label>
+        <button id="activate" type="button" disabled>Activate</button>
+      </div>
+    </section>
+    <form id="speech">
+      <label for="text">Text to synthesize</label>
+      <textarea id="text" rows="5" required></textarea>
+      <div class="actions">
+        <label>Language <select id="language"><option value="">Model default</option></select></label>
+        <label id="expression-field" hidden>Expression <select id="expression"><option value="">Default</option></select></label>
+        <button id="generate" type="submit" disabled>Generate audio</button>
+        <button id="stop" type="button" disabled>Cancel</button>
+      </div>
+    </form>
+    <section id="result" hidden aria-label="Generated speech">
+      <audio id="player" controls preload="metadata"></audio>
+      <a id="download" download="alice-tts.wav">Download WAV</a>
+    </section>
+    <p id="status" role="status"></p>
+  </main>
+</body>
+</html>

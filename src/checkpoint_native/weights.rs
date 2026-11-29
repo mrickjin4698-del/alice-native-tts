@@ -14,20 +14,22 @@ const MAX_PICKLE_BYTES: u64 = 2 * 1024 * 1024;
 pub(super) enum Component {
     Gpt,
     Sovits,
+    SovitsPlus,
 }
 
 impl Component {
     fn name(self) -> &'static str {
         match self {
             Self::Gpt => "GPT",
-            Self::Sovits => "SoVITS",
+            Self::Sovits => "v2Pro SoVITS",
+            Self::SovitsPlus => "v2ProPlus SoVITS",
         }
     }
 
     fn profile(self) -> &'static str {
         match self {
             Self::Gpt => include_str!("gpt-profile.json"),
-            Self::Sovits => include_str!("sovits-profile.json"),
+            Self::Sovits | Self::SovitsPlus => include_str!("sovits-profile.json"),
         }
     }
 }
@@ -47,10 +49,10 @@ impl CheckpointReader {
         file.read_exact(&mut header)?;
         let restore_zip_magic = match (&header, component) {
             (b"PK\x03\x04", _) => false,
-            (b"05\x03\x04", Component::Sovits) => true,
+            (b"05\x03\x04", Component::Sovits) | (b"06\x03\x04", Component::SovitsPlus) => true,
             _ => {
                 return Err(invalid(format!(
-                    "{} checkpoint is not a supported v2Pro PyTorch ZIP: {}",
+                    "{} checkpoint is not a supported PyTorch ZIP: {}",
                     component.name(),
                     path.display()
                 )))
@@ -91,7 +93,9 @@ fn global(value: &Value<'_>, module: &str, name: &str) -> bool {
 
 fn fields<'v, 'p>(value: &'v Value<'p>) -> Option<&'v [Value<'p>]> {
     match value {
-        Value::Build(_, attributes) => fields(attributes),
+        // PyTorch state_dict uses an OrderedDict with a separate _metadata
+        // attribute. Its tensors live in the target, while HParams live in attributes.
+        Value::Build(target, attributes) => fields(target).or_else(|| fields(attributes)),
         Value::Global(class, arguments) if global(class, "collections", "OrderedDict") => {
             match arguments.as_slice() {
                 [_, Value::Seq(SequenceType::Tuple, items)] => Some(items),
@@ -143,17 +147,29 @@ fn same_setting(value: &Value<'_>, expected: &Json) -> bool {
 }
 
 fn check_profile(root: &Value<'_>, component: Component) -> Result<()> {
-    let expected: HashMap<String, HashMap<String, Json>> =
+    let mut expected: HashMap<String, HashMap<String, Json>> =
         serde_json::from_str(component.profile())?;
+    if matches!(component, Component::SovitsPlus) {
+        let overrides: HashMap<String, HashMap<String, Json>> =
+            serde_json::from_str(include_str!("sovits-plus-profile.json"))?;
+        for (section, settings) in overrides {
+            expected.entry(section).or_default().extend(settings);
+        }
+    }
     let config =
         field(root, "config").ok_or_else(|| invalid("checkpoint is missing its config"))?;
     for (section, settings) in expected {
         let section_value = field(config, &section);
         for (name, expected) in settings {
             let actual = section_value.and_then(|value| field(value, &name));
+            // Official base SoVITS weights can omit this label. The tagged
+            // header and the architecture fields and tensor shapes still apply.
+            if section == "model" && name == "version" && actual.is_none() {
+                continue;
+            }
             if !actual.is_some_and(|value| same_setting(value, &expected)) {
                 return Err(invalid(format!(
-                    "{} checkpoint config {section}.{name} must be {expected} for the v2Pro architecture",
+                    "{} checkpoint config {section}.{name} must be {expected}",
                     component.name()
                 )));
             }
@@ -399,20 +415,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn restores_a_v2pro_header_only_in_the_reader() {
+    fn restores_tagged_sovits_headers_only_in_the_reader() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("voice.pth");
-        let original = b"05\x03\x04data";
-        std::fs::write(&path, original).unwrap();
-        let mut reader = CheckpointReader::open(&path, Component::Sovits).unwrap();
-        let mut first = [0];
-        reader.read_exact(&mut first).unwrap();
-        assert_eq!(first, *b"P");
-        reader.seek(SeekFrom::Start(1)).unwrap();
-        let mut rest = Vec::new();
-        reader.read_to_end(&mut rest).unwrap();
-        assert_eq!(rest, b"K\x03\x04data");
-        assert_eq!(std::fs::read(path).unwrap(), original);
+        for (original, component) in [
+            (b"05\x03\x04data", Component::Sovits),
+            (b"06\x03\x04data", Component::SovitsPlus),
+        ] {
+            std::fs::write(&path, original).unwrap();
+            let mut reader = CheckpointReader::open(&path, component).unwrap();
+            let mut first = [0];
+            reader.read_exact(&mut first).unwrap();
+            assert_eq!(first, *b"P");
+            reader.seek(SeekFrom::Start(1)).unwrap();
+            let mut rest = Vec::new();
+            reader.read_to_end(&mut rest).unwrap();
+            assert_eq!(rest, b"K\x03\x04data");
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn reads_official_state_dict_tensors_before_metadata_attributes() {
+        let weight = Value::Seq(
+            SequenceType::Tuple,
+            vec![Value::String("ssl_proj.weight"), Value::Int(42)],
+        );
+        let ordered = Value::Global(
+            Box::new(Value::Raw(std::borrow::Cow::Owned(PickleOp::GLOBAL(
+                "collections",
+                "OrderedDict",
+            )))),
+            vec![
+                Value::Seq(SequenceType::Tuple, vec![]),
+                Value::Seq(SequenceType::Tuple, vec![weight]),
+            ],
+        );
+        let meta = Value::Seq(SequenceType::Dict, vec![]);
+        let wrapped = Value::Build(Box::new(ordered), Box::new(meta));
+        assert!(matches!(
+            field(&wrapped, "ssl_proj.weight"),
+            Some(Value::Int(42))
+        ));
     }
 
     #[test]

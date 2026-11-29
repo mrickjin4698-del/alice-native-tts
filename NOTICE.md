@@ -14,7 +14,7 @@ The phoneme ordering in the native pack tool follows the g2p_en checkpoint
 format from Kyubyong Park and Jongseok Kim's Apache-2.0 g2p project.
 [g2p_en](https://github.com/Kyubyong/g2p)
 
-The weight-free v2Pro operator graphs in `src/checkpoint_native/graphs/` are
+The weight-free v2Pro and v2ProPlus operator graphs in `src/checkpoint_native/graphs/` are
 built from the Apache-2.0 GPT-SoVITS minimal-inference architecture at
 `6916eb2e9c227aeb28468ce6fa86ad5b17ead532`. The maintainer script
 `tools/generate-v2pro-checkpoint-graphs.py` rebuilds them with PyTorch 2.7 and

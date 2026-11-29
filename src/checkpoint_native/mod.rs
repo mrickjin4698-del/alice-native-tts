@@ -1,6 +1,10 @@
 mod weights;
 
-use crate::{check, invalid, session::NativePrecision, Result};
+use crate::{
+    check, invalid,
+    session::{ModelFamily, NativePrecision},
+    Result,
+};
 use ort::{
     session::{builder::SessionBuilder, Session},
     value::Tensor,
@@ -67,6 +71,7 @@ struct TensorProto {
 pub(crate) struct VoiceGraphs {
     gpt: Weights,
     sovits: Weights,
+    family: ModelFamily,
     pub(crate) precision: NativePrecision,
 }
 
@@ -74,6 +79,7 @@ impl VoiceGraphs {
     pub(crate) fn open(
         gpt: &Path,
         sovits: &Path,
+        family: ModelFamily,
         precision: NativePrecision,
         cancel: &impl Fn() -> bool,
     ) -> Result<Self> {
@@ -86,10 +92,16 @@ impl VoiceGraphs {
         check(cancel)?;
         let gpt = Weights::open(gpt, Component::Gpt)?;
         check(cancel)?;
-        let sovits = Weights::open(sovits, Component::Sovits)?;
+        let component = if family == ModelFamily::V2ProPlus {
+            Component::SovitsPlus
+        } else {
+            Component::Sovits
+        };
+        let sovits = Weights::open(sovits, component)?;
         Ok(Self {
             gpt,
             sovits,
+            family,
             precision,
         })
     }
@@ -117,11 +129,15 @@ impl VoiceGraphs {
                 "vq_model.",
             ),
             "sovits_stream" => (
-                include_bytes!("graphs/sovits_stream.onnx").as_slice(),
+                if self.family == ModelFamily::V2ProPlus {
+                    include_bytes!("graphs/sovits_plus_stream.onnx").as_slice()
+                } else {
+                    include_bytes!("graphs/sovits_stream.onnx").as_slice()
+                },
                 &mut self.sovits,
                 "model.",
             ),
-            _ => return Err(invalid(format!("no v2Pro checkpoint graph for {name}"))),
+            _ => return Err(invalid(format!("no native checkpoint graph for {name}"))),
         };
         #[cfg(feature = "r1-cuda-ep")]
         let graph = match (self.precision, name) {
@@ -132,7 +148,11 @@ impl VoiceGraphs {
                 include_bytes!("graphs/gpt_step_fp16.onnx").as_slice()
             }
             (NativePrecision::Fp16, "sovits_stream") => {
-                include_bytes!("graphs/sovits_stream_fp16.onnx").as_slice()
+                if self.family == ModelFamily::V2ProPlus {
+                    include_bytes!("graphs/sovits_plus_stream_fp16.onnx").as_slice()
+                } else {
+                    include_bytes!("graphs/sovits_stream_fp16.onnx").as_slice()
+                }
             }
             _ => graph,
         };

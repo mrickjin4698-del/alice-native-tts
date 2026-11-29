@@ -12,6 +12,8 @@ Alice Native TTS runs GPT-SoVITS in Rust. Use `alice-tts` to write a WAV, pipe a
 into an application, or keep a model loaded for repeated requests. The native
 v2Pro path reads original `.ckpt` and `.pth` files with shared frontend assets.
 
+> The experimental runtime adds original v2ProPlus checkpoint inference, model and voice discovery, HTTP streaming and incremental speech sessions. See the [runtime API and Python client](docs/runtime-api.md) and the [AnifLive-TTS comparison](docs/aniflive-runtime-parity.md).
+
 ## Quick start
 
 Install the CLI from this checkout with a stable Rust toolchain. Supply a v2Pro
@@ -48,7 +50,7 @@ The Windows build was tested with ONNX Runtime 1.30.0, CUDA 13 and cuDNN 9.
 | --- | --- |
 | `alice-tts synthesize MODEL` | A file or binary WAV or PCM over stdout. `--text-file -` reads UTF-8 from stdin up to EOF. |
 | `alice-tts worker MODEL` | A persistent JSONL subprocess with `ready`, PCM chunks, completion and cancellation. [JSONL protocol](docs/standalone.md#jsonl-协议) |
-| `alice-tts serve MODEL` | HTTP WAV and WebSocket PCM using one loaded model. [HTTP and WebSocket](docs/standalone.md#http-与-websocket) |
+| `alice-tts serve MODEL` | HTTP WAV and PCM, incremental WebSocket and a model catalog. [Runtime API](docs/runtime-api.md) |
 | `alice_native_tts::session` | `Model` and `Session` in your Rust process, with PCM16 callbacks. [Session API](src/session.rs) |
 
 Pipe WAV into FFmpeg in PowerShell 7.4 or later.
@@ -127,10 +129,11 @@ Other measured paths include [ABI-1 CPU and DirectML](docs/performance.md),
 
 | Model input | Runtime | Audio delivery |
 | --- | --- | --- |
-| Original v2Pro `.ckpt` and `.pth` | Rust with `raw-checkpoint` and the shared v2Pro frontend | 32 kHz, token chunks |
+| Original v2Pro and v2ProPlus `.ckpt` and `.pth` | Rust with `raw-checkpoint` and the shared v2Pro frontend | 32 kHz, token chunks |
 | v2Pro ABI-1 pack | Rust and ONNX Runtime | 32 kHz, token chunks with the matching streaming graph |
 | v3, v4, V5 Turbo and V5 Dev ABI-2 packs | Rust schedules GPT, diffusion and vocoding | Text fragments at 24 kHz for v3 and 48 kHz for the others |
 | v1, v2, v2Pro, v2ProPlus, v3, v4, V5 Turbo and V5 Dev checkpoints | Local GPT-SoVITS Python adapter | Streaming mode and sample rate follow the model family |
+| Irodori-TTS and Drama3 Q2 | Irodori runtime or audio.cpp | [Standalone setup](docs/standalone.md) |
 
 `alice-tts pack` assembles ABI-1 packs from exported ONNX graphs and accepts
 CMUdict and g2p_en inputs or existing frontend JSON. `pack.json` identifies a
@@ -164,7 +167,8 @@ fingerprint.
 ### Native frontend and scope
 
 The native frontend handles Mandarin and English using batched G2PW and
-GRU-based English G2P. Number, date, time, currency, percentage and temperature
+GRU-based English G2P. The optional GPT-SoVITS phonemizer adds Cantonese,
+Japanese and Korean with native model inference. [Setup](docs/runtime-api.md#cantonese-japanese-and-korean) Number, date, time, currency, percentage and temperature
 normalization covers supported display forms. Pronunciation coverage is limited
 for neutral tones, erhua and English homographs that depend on part of speech.
 

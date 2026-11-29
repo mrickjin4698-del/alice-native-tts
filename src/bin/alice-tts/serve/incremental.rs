@@ -1,0 +1,259 @@
+use super::{
+    close_session, finish_close, pcm_bytes, read_request, send, send_json, ApiError, Expression,
+    Fragment, Input, Output, ServerState, MAX_REQUEST_BYTES, SOCKET_TIMEOUT,
+};
+use axum::extract::{
+    ws::{Message, WebSocket, WebSocketUpgrade},
+    State,
+};
+use axum::http::StatusCode;
+use axum::response::Response;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio::time::{sleep_until, timeout, Instant};
+
+const QUEUED_FRAGMENTS: usize = 16;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum Command {
+    Start {
+        model: Option<String>,
+        #[serde(alias = "voice_profile")]
+        voice: Option<String>,
+        language: Option<String>,
+        request_id: Option<String>,
+        expression: Option<Expression>,
+    },
+    Append {
+        text: String,
+    },
+    Flush,
+    Finish,
+    Cancel,
+}
+
+#[derive(Default)]
+struct Pending(String);
+
+fn terminal_punctuation(ch: char) -> bool {
+    matches!(ch, '.' | '?' | '!' | '。' | '？' | '！' | '\n')
+}
+
+impl Pending {
+    fn drain(&mut self, limit: usize, flush: bool) -> Vec<Fragment> {
+        let mut fragments = Vec::new();
+        let mut start = 0;
+        while start < self.0.len() {
+            let rest = &self.0[start..];
+            let mut chars = rest.char_indices().peekable();
+            let mut last_space = None;
+            let mut end = None;
+            let mut seen = 0;
+            while let Some((index, ch)) = chars.next() {
+                seen += 1;
+                let after = index + ch.len_utf8();
+                if ch.is_whitespace() && seen >= limit / 2 {
+                    last_space = Some(after);
+                }
+                if terminal_punctuation(ch)
+                    && (ch != '.'
+                        || !chars
+                            .peek()
+                            .is_some_and(|(_, next)| next.is_ascii_alphanumeric()))
+                {
+                    let mut boundary = after;
+                    while seen < limit
+                        && chars.peek().is_some_and(|(_, next)| {
+                            terminal_punctuation(*next)
+                                || matches!(next, '"' | '”' | '’' | '」' | '』' | '）' | ')')
+                        })
+                    {
+                        let (index, next) = chars.next().expect("peeked punctuation");
+                        seen += 1;
+                        boundary = index + next.len_utf8();
+                    }
+                    end = Some(boundary);
+                    break;
+                }
+                if seen == limit {
+                    end = Some(last_space.unwrap_or(after));
+                    break;
+                }
+            }
+            let Some(end) = end.or(flush.then_some(rest.len())) else {
+                break;
+            };
+            let text = rest[..end].trim();
+            if !text.is_empty() {
+                fragments.push(Fragment::Text(text.to_owned()));
+            }
+            start += end;
+        }
+        self.0.drain(..start);
+        fragments
+    }
+}
+
+fn queue(sender: &mpsc::Sender<Fragment>, fragments: Vec<Fragment>) -> Result<(), ApiError> {
+    let permits = sender
+        .try_reserve_many(fragments.len())
+        .map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "session_queue_full",
+                "session is receiving text faster than it can synthesize",
+            ),
+            mpsc::error::TrySendError::Closed(_) => ApiError::unavailable(),
+        })?;
+    for (permit, item) in permits.zip(fragments) {
+        permit.send(item);
+    }
+    Ok(())
+}
+
+pub(super) async fn upgrade(State(state): State<ServerState>, ws: WebSocketUpgrade) -> Response {
+    ws.max_message_size(MAX_REQUEST_BYTES)
+        .max_frame_size(MAX_REQUEST_BYTES)
+        .on_upgrade(move |mut socket| async move {
+            let terminal = session(&mut socket, &state).await;
+            close_session(&mut socket, terminal).await;
+        })
+}
+
+async fn session(socket: &mut WebSocket, state: &ServerState) -> Result<Option<Value>, ApiError> {
+    let start = match timeout(SOCKET_TIMEOUT, read_request(socket)).await {
+        Ok(Some(start)) => start?,
+        Ok(None) => return Ok(None),
+        Err(_) => return Err(ApiError::invalid("timed out waiting for start")),
+    };
+    let Command::Start {
+        model,
+        voice,
+        language,
+        request_id,
+        expression,
+    } = start
+    else {
+        return Err(ApiError::invalid(
+            "send start as the first session operation",
+        ));
+    };
+    let (sender, receiver) = mpsc::channel(QUEUED_FRAGMENTS);
+    let mut sender = Some(sender);
+    let mut synthesis = state.start(
+        Input::Fragments(receiver),
+        language,
+        model.as_deref(),
+        voice.as_deref(),
+        request_id,
+        expression.map(Expression::id),
+    )?;
+    let limit = synthesis.active.max_text_chars();
+    let mut metadata = synthesis.metadata();
+    metadata["max_text_chars"] = json!(limit);
+    if !send_json(socket, &metadata).await {
+        return Ok(None);
+    }
+
+    let cancelled = synthesis.cancelled.clone();
+    let mut deadline = Instant::now() + IDLE_TIMEOUT;
+    let mut pending = Pending::default();
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancelled.wait() => return Ok(Some(json!({"type": "cancelled", "request_id": synthesis.id}))),
+            _ = sleep_until(deadline) => return Err(ApiError::invalid("speech session expired after 60 seconds of inactivity")),
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(Message::Text(text))) => {
+                        let command = serde_json::from_str(text.as_str()).map_err(|error| ApiError::invalid(error.to_string()))?;
+                        if matches!(command, Command::Cancel) {
+                            return Ok(Some(json!({"type": "cancelled", "request_id": synthesis.id})));
+                        }
+                        let open = sender.as_ref().ok_or_else(|| ApiError::invalid("text input already finished"))?;
+                        match command {
+                            Command::Append { text } => {
+                                pending.0.push_str(&text);
+                                queue(open, pending.drain(limit, false))?;
+                            }
+                            Command::Flush => {
+                                let mut items = pending.drain(limit, true);
+                                items.push(Fragment::Flush);
+                                queue(open, items)?;
+                            }
+                            Command::Finish => {
+                                queue(open, pending.drain(limit, true))?;
+                                sender = None;
+                            }
+                            Command::Start { .. } => return Err(ApiError::invalid("session already started")),
+                            Command::Cancel => unreachable!("cancel handled above"),
+                        }
+                        deadline = Instant::now() + IDLE_TIMEOUT;
+                    }
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                    Some(Ok(Message::Binary(_))) => return Err(ApiError::invalid("expected JSON text")),
+                    Some(Ok(Message::Close(_))) => {
+                        drop(sender);
+                        drop(synthesis);
+                        finish_close(socket).await;
+                        return Ok(None);
+                    }
+                    Some(Err(_)) | None => return Ok(None),
+                }
+            }
+            output = synthesis.audio.recv() => {
+                let sent = match output {
+                    Some(Output::Audio(pcm)) => send(socket, Message::Binary(pcm_bytes(pcm).into())).await,
+                    Some(Output::Flushed(samples)) => send_json(socket, &json!({"type": "flushed", "samples": samples})).await,
+                    None => {
+                        let samples = synthesis.finish().await?;
+                        return Ok(Some(json!({"type": "done", "request_id": synthesis.id, "samples": samples})));
+                    }
+                };
+                if !sent {
+                    return Ok(None);
+                }
+                deadline = Instant::now() + IDLE_TIMEOUT;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(parts: Vec<Fragment>) -> Vec<String> {
+        parts
+            .into_iter()
+            .map(|item| match item {
+                Fragment::Text(text) => text,
+                Fragment::Flush => panic!("unexpected flush marker"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn incrementally_splits_complete_clauses_and_flushes_tail() {
+        let mut pending = Pending("你好".into());
+        assert!(pending.drain(50, false).is_empty());
+        pending.0.push_str("？！今天是 3.14 吗？ Ready");
+        assert_eq!(
+            text(pending.drain(50, false)),
+            ["你好？！", "今天是 3.14 吗？"]
+        );
+        assert_eq!(text(pending.drain(50, true)), ["Ready"]);
+        assert!(pending.0.is_empty());
+    }
+
+    #[test]
+    fn bounds_punctuation_free_text_without_splitting_utf8() {
+        let mut pending = Pending("一二三四五六七".into());
+        assert_eq!(text(pending.drain(3, false)), ["一二三", "四五六"]);
+        assert_eq!(text(pending.drain(3, true)), ["七"]);
+    }
+}

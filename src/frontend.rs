@@ -5,7 +5,9 @@ use crate::profiling::{ProfileCollector, ProfilePhase};
 use crate::{
     check,
     inference::{open_on, tf, ti},
-    invalid, Backend, Result,
+    invalid,
+    session::phonemizer::Phonemizer,
+    Backend, Result,
 };
 use ort::session::Session;
 use serde::Deserialize;
@@ -174,6 +176,8 @@ pub(crate) struct Frontend {
     g2pw_batch_size: usize,
     cache_config: FrontendCacheConfig,
     parallel_frontend: bool,
+    phonemizer: Option<Phonemizer>,
+    override_language: Option<&'static str>,
 }
 
 impl Frontend {
@@ -260,6 +264,8 @@ impl Frontend {
                 .ok()
                 .as_deref()
                 == Some("1"),
+            phonemizer: None,
+            override_language: None,
         })
     }
 
@@ -698,6 +704,19 @@ impl Frontend {
         Ok((phones, features))
     }
 
+    pub(crate) fn set_phonemizer(&mut self, phonemizer: Phonemizer) {
+        self.phonemizer = Some(phonemizer);
+    }
+
+    pub(crate) fn set_language(&mut self, language: Option<&str>) {
+        self.override_language = match language {
+            Some("ja") => Some("ja"),
+            Some("ko") => Some("ko"),
+            Some("yue") => Some("yue"),
+            _ => None,
+        };
+    }
+
     pub fn process(
         &mut self,
         text: &str,
@@ -713,6 +732,19 @@ impl Frontend {
         cancel: &impl Fn() -> bool,
         profile: &mut ProfileCollector,
     ) -> Result<(Vec<i64>, Vec<f32>)> {
+        if let Some(language) = self.override_language {
+            let phonemizer = self
+                .phonemizer
+                .as_mut()
+                .ok_or_else(|| invalid("multilingual phonemizer is unavailable"))?;
+            let phones = phonemizer.phones(text, language, cancel)?;
+            let ids: Vec<_> = phones
+                .iter()
+                .map(|phone| self.phone(phone))
+                .collect::<Result<_>>()?;
+            let features = vec![0.0; ids.len() * 1024];
+            return Ok((ids, features));
+        }
         let normalized = profile.measure(ProfilePhase::FrontendNormalize, || normalize(text));
         let key = frontend_cache_key(&normalized, self.cache_config);
         if self.frontend_cache_enabled {

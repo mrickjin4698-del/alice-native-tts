@@ -1,4 +1,13 @@
-use super::{invalid, wav_spec};
+#[path = "serve/catalog.rs"]
+mod catalog;
+#[path = "serve/incremental.rs"]
+mod incremental;
+#[path = "serve/speech.rs"]
+mod speech;
+#[path = "serve/ui.rs"]
+mod ui;
+
+use super::invalid;
 use alice_native_tts::session::{
     Device, Model, ModelInfo, Session, SessionError, SessionOptions, SessionResult,
 };
@@ -7,27 +16,27 @@ use axum::extract::{
     ws::{close_code, CloseFrame, Message, WebSocket, WebSocketUpgrade},
     DefaultBodyLimit, State,
 };
-use axum::http::{header, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::Deserialize;
+use catalog::{Catalog, Selection};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::future::IntoFuture;
-use std::io::Cursor;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc, Mutex, RwLock, Weak,
 };
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, oneshot, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 
 const MAX_REQUEST_BYTES: usize = 16 * 1024;
 const MAX_TEXT_CHARS: usize = 4096;
-const MAX_WAV_SAMPLES: usize = 16 * 1024 * 1024;
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Deserialize)]
@@ -61,13 +70,33 @@ impl ApiError {
     fn invalid(message: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, "invalid_request", message)
     }
+
+    fn unavailable() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "no model is available",
+        )
+    }
+
+    fn cancelled() -> Self {
+        Self::new(StatusCode::CONFLICT, "cancelled", "synthesis cancelled")
+    }
+}
+
+impl From<JsonRejection> for ApiError {
+    fn from(rejection: JsonRejection) -> Self {
+        Self::new(rejection.status(), "invalid_request", rejection.body_text())
+    }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         (
             self.status,
-            Json(json!({"error": {"code": self.code, "message": self.message}})),
+            Json(json!({
+                "error": {"code": self.code, "message": self.message, "type": self.code},
+            })),
         )
             .into_response()
     }
@@ -82,152 +111,428 @@ fn synthesis_error(error: impl std::fmt::Display) -> ApiError {
     )
 }
 
+#[derive(Default)]
+struct Cancellation {
+    stopped: AtomicBool,
+    changed: Notify,
+}
+
+impl Cancellation {
+    fn cancel(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
+        self.changed.notify_waiters();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed)
+    }
+
+    async fn wait(&self) {
+        let changed = self.changed.notified();
+        if !self.is_cancelled() {
+            changed.await;
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Expression {
+    profile: String,
+    enabled: Option<bool>,
+}
+
+impl Expression {
+    fn id(self) -> String {
+        if self.enabled == Some(false) {
+            "default".into()
+        } else {
+            self.profile
+        }
+    }
+}
+
+struct Segment {
+    text: String,
+    expression: Option<String>,
+}
+
+enum Input {
+    Text(String),
+    Segments(Vec<Segment>),
+    Fragments(mpsc::Receiver<Fragment>),
+}
+
+enum Fragment {
+    Text(String),
+    Flush,
+}
+
+enum Output {
+    Audio(Vec<i16>),
+    Flushed(u64),
+}
+
 struct Job {
-    request: SpeechRequest,
-    cancelled: Arc<AtomicBool>,
-    audio: mpsc::Sender<Vec<i16>>,
+    input: Input,
+    language: Option<String>,
+    expression: Option<String>,
+    cancelled: Arc<Cancellation>,
+    audio: mpsc::Sender<Output>,
     done: oneshot::Sender<SessionResult<u64>>,
-    permit: OwnedSemaphorePermit,
+    _permit: Arc<OwnedSemaphorePermit>,
+}
+
+enum Work {
+    Synthesis(Job),
+    Activate {
+        selection: Selection,
+        done: oneshot::Sender<SessionResult<ActiveModel>>,
+        _permit: OwnedSemaphorePermit,
+    },
 }
 
 struct Synthesis {
-    cancelled: Arc<AtomicBool>,
-    audio: mpsc::Receiver<Vec<i16>>,
+    cancelled: Arc<Cancellation>,
+    audio: mpsc::Receiver<Output>,
     done: oneshot::Receiver<SessionResult<u64>>,
+    active: ActiveModel,
+    id: String,
+    _permit: Arc<OwnedSemaphorePermit>,
 }
 
 impl Synthesis {
     async fn finish(&mut self) -> Result<u64, ApiError> {
-        (&mut self.done)
-            .await
-            .map_err(synthesis_error)?
-            .map_err(synthesis_error)
+        match (&mut self.done).await.map_err(synthesis_error)? {
+            Ok(samples) => Ok(samples),
+            Err(SessionError::Cancelled) => Err(ApiError::cancelled()),
+            Err(error) => Err(synthesis_error(error)),
+        }
+    }
+
+    fn metadata(&self) -> Value {
+        json!({
+            "type": "start",
+            "request_id": self.id,
+            "model": self.active.selection.model,
+            "voice": self.active.selection.voice,
+            "sample_rate": self.active.sample_rate(),
+            "channels": 1,
+            "pcm_format": "s16le",
+            "streaming": self.active.info.streaming,
+        })
     }
 }
 
 impl Drop for Synthesis {
     fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Relaxed);
+        self.cancelled.cancel();
     }
 }
 
-#[derive(Clone)]
-struct ServerState {
-    model: Arc<ModelInfo>,
+#[derive(Clone, Serialize)]
+struct ActiveModel {
+    #[serde(flatten)]
+    selection: Selection,
     device: Device,
-    jobs: mpsc::Sender<Job>,
-    available: Arc<Semaphore>,
+    info: ModelInfo,
+    expressions: Vec<String>,
 }
 
-impl ServerState {
+impl ActiveModel {
     fn sample_rate(&self) -> u32 {
-        self.model.sample_rate.expect("loaded model sample rate")
+        self.info.sample_rate.expect("loaded model sample rate")
     }
 
     fn max_text_chars(&self) -> usize {
-        self.model
+        self.info
             .max_text_chars()
             .unwrap_or(MAX_TEXT_CHARS)
             .min(MAX_TEXT_CHARS)
     }
+}
 
-    fn start(&self, request: SpeechRequest) -> Result<Synthesis, ApiError> {
-        let limit = self.max_text_chars();
-        if request.text.trim().is_empty() || request.text.chars().count() > limit {
-            return Err(ApiError::invalid(format!(
-                "text must be non-empty and at most {limit} characters"
-            )));
+struct RunningRequest {
+    id: String,
+    cancel: Weak<Cancellation>,
+}
+
+#[derive(Clone)]
+struct ServerState {
+    catalog: Arc<Catalog>,
+    active: Arc<RwLock<Option<ActiveModel>>>,
+    work: mpsc::Sender<Work>,
+    available: Arc<Semaphore>,
+    ids: Arc<AtomicU64>,
+    running: Arc<Mutex<Option<RunningRequest>>>,
+}
+
+impl ServerState {
+    fn active(&self) -> Option<ActiveModel> {
+        self.active.read().expect("active model lock").clone()
+    }
+
+    fn reserve(&self) -> Result<OwnedSemaphorePermit, ApiError> {
+        self.available
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "busy", "model is busy"))
+    }
+
+    fn start(
+        &self,
+        input: Input,
+        language: Option<String>,
+        model: Option<&str>,
+        voice: Option<&str>,
+        request_id: Option<String>,
+        expression: Option<String>,
+    ) -> Result<Synthesis, ApiError> {
+        let permit = Arc::new(self.reserve()?);
+        let active = self.active().ok_or_else(ApiError::unavailable)?;
+        if model.is_some_and(|model| {
+            model != active.selection.model && !matches!(model, "tts-1" | "tts-1-hd")
+        }) || voice.is_some_and(|voice| voice != active.selection.voice)
+        {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "selection_inactive",
+                "activate this model and voice first",
+            ));
         }
-        if request
-            .language
+        if language
             .as_ref()
-            .is_some_and(|language| !self.model.languages.contains(language))
+            .is_some_and(|language| !active.info.languages.contains(language))
         {
             return Err(ApiError::invalid("language is unsupported by this model"));
         }
-        let permit =
-            self.available.clone().try_acquire_owned().map_err(|_| {
-                ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "busy", "model is busy")
-            })?;
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let validate_expression = |id: Option<&str>| {
+            if id.is_some_and(|id| id != "default" && !active.expressions.iter().any(|p| p == id)) {
+                Err(ApiError::invalid(
+                    "reference profile is unsupported by this model",
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        let limit = active.max_text_chars();
+        let validate_text = |text: &str| {
+            if text.trim().is_empty() || text.chars().count() > limit {
+                Err(ApiError::invalid(format!(
+                    "text must be non-empty and at most {limit} characters"
+                )))
+            } else {
+                Ok(())
+            }
+        };
+        validate_expression(expression.as_deref())?;
+        match &input {
+            Input::Text(text) => validate_text(text)?,
+            Input::Segments(parts) => {
+                for segment in parts {
+                    validate_text(&segment.text)?;
+                    validate_expression(segment.expression.as_deref())?;
+                }
+            }
+            Input::Fragments(_) => {}
+        }
+
+        let id = match request_id {
+            Some(id)
+                if id.len() <= 64
+                    && !id.is_empty()
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) =>
+            {
+                id
+            }
+            Some(_) => {
+                return Err(ApiError::invalid(
+                    "request_id must contain 1–64 letters, numbers, hyphens, or underscores",
+                ))
+            }
+            None => format!("alice-{}", self.ids.fetch_add(1, Ordering::Relaxed)),
+        };
+        let cancelled = Arc::new(Cancellation::default());
         let (audio, pcm) = mpsc::channel(2);
         let (done, completion) = oneshot::channel();
-        self.jobs
-            .try_send(Job {
-                request,
+        self.work
+            .try_send(Work::Synthesis(Job {
+                input,
+                language,
+                expression,
                 cancelled: cancelled.clone(),
                 audio,
                 done,
-                permit,
-            })
-            .map_err(|_| {
-                ApiError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "unavailable",
-                    "model worker is unavailable",
-                )
-            })?;
+                _permit: permit.clone(),
+            }))
+            .map_err(|_| ApiError::unavailable())?;
+        *self.running.lock().expect("running request lock") = Some(RunningRequest {
+            id: id.clone(),
+            cancel: Arc::downgrade(&cancelled),
+        });
         Ok(Synthesis {
+            active,
             cancelled,
             audio: pcm,
             done: completion,
+            id,
+            _permit: permit,
         })
+    }
+
+    fn start_text(&self, request: SpeechRequest) -> Result<Synthesis, ApiError> {
+        self.start(
+            Input::Text(request.text),
+            request.language,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+
+    fn cancel(&self, id: &str) -> bool {
+        let running = self.running.lock().expect("running request lock");
+        if let Some(cancel) = running
+            .as_ref()
+            .filter(|request| request.id == id)
+            .and_then(|request| request.cancel.upgrade())
+        {
+            cancel.cancel();
+            true
+        } else {
+            false
+        }
     }
 }
 
-async fn health(State(state): State<ServerState>) -> Json<Value> {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ActivateRequest {
+    model: String,
+    #[serde(alias = "voice_profile")]
+    voice: Option<String>,
+}
+
+async fn activate(
+    State(state): State<ServerState>,
+    input: Result<Json<ActivateRequest>, JsonRejection>,
+) -> Result<Json<ActiveModel>, ApiError> {
+    let Json(request) = input?;
+    let selection = state.catalog.select(request.model, request.voice)?;
+    let permit = state.reserve()?;
+    if let Some(active) = state
+        .active()
+        .filter(|active| active.selection == selection)
+    {
+        return Ok(Json(active));
+    }
+    let (done, result) = oneshot::channel();
+    state
+        .work
+        .try_send(Work::Activate {
+            selection,
+            done,
+            _permit: permit,
+        })
+        .map_err(|_| ApiError::unavailable())?;
+    match result.await.map_err(|_| ApiError::unavailable())? {
+        Ok(active) => Ok(Json(active)),
+        Err(error) => {
+            eprintln!("alice-tts serve: activation failed: {error}");
+            Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "activation_failed",
+                "failed to load the selected voice",
+            ))
+        }
+    }
+}
+
+async fn health(State(state): State<ServerState>) -> Response {
+    match state.active() {
+        Some(active) => Json(json!({
+            "status": "ready",
+            "protocol_version": 1,
+            "max_text_chars": active.max_text_chars(),
+            "device": active.device,
+            "model": active.info,
+            "active": active.selection,
+            "expressions": active.expressions,
+        }))
+        .into_response(),
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"status": "unavailable"})),
+        )
+            .into_response(),
+    }
+}
+
+async fn capabilities(State(state): State<ServerState>) -> Json<Value> {
+    let active = state.active();
     Json(json!({
-        "status": "ready",
         "protocol_version": 1,
-        "max_text_chars": state.max_text_chars(),
-        "device": state.device,
-        "model": &*state.model,
+        "speech": "/v1/audio/speech",
+        "pcm_streaming": true,
+        "response_formats": ["wav", "pcm"],
+        "speech_session": {
+            "url": "/v1/audio/sessions/ws",
+            "operations": ["start", "append", "flush", "finish", "cancel"],
+        },
+        "model_activation": "/v1/models/activate",
+        "expressions": "/v1/expressions",
+        "cancellation": "/v1/audio/cancel",
+        "max_text_chars": active.as_ref().map(ActiveModel::max_text_chars),
+        "active": active,
     }))
 }
 
-async fn synthesize_http(
-    State(state): State<ServerState>,
-    input: Result<Json<SpeechRequest>, JsonRejection>,
-) -> Result<Response, ApiError> {
-    let Json(request) = input.map_err(|rejection| {
-        ApiError::new(rejection.status(), "invalid_request", rejection.body_text())
-    })?;
-    let mut synthesis = state.start(request)?;
-    let mut bytes = Cursor::new(Vec::new());
-    let mut wav = hound::WavWriter::new(&mut bytes, wav_spec(state.sample_rate()))
-        .map_err(synthesis_error)?;
-    let mut samples = 0;
-    while let Some(pcm) = synthesis.audio.recv().await {
-        samples += pcm.len();
-        if samples > MAX_WAV_SAMPLES {
-            return Err(ApiError::new(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "audio_too_large",
-                "result exceeds the WAV size limit; use the WebSocket endpoint",
-            ));
-        }
-        let mut writer = wav.get_i16_writer(pcm.len() as u32);
-        for sample in pcm {
-            writer.write_sample(sample);
-        }
-        writer.flush().map_err(synthesis_error)?;
-    }
-    synthesis.finish().await?;
-    wav.finalize().map_err(synthesis_error)?;
-    Ok((
-        [
-            (header::CONTENT_TYPE, "audio/wav"),
-            (header::CACHE_CONTROL, "no-store"),
-        ],
-        bytes.into_inner(),
-    )
-        .into_response())
+async fn models(State(state): State<ServerState>) -> Json<Value> {
+    let active = state.active();
+    let data: Vec<_> = state
+        .catalog
+        .models
+        .iter()
+        .map(|(id, entry)| {
+            json!({
+                "id": id,
+                "object": "model",
+                "owned_by": "local",
+                "active": active.as_ref().is_some_and(|active| active.selection.model == *id),
+                "default_voice": entry.default_voice,
+            })
+        })
+        .collect();
+    Json(json!({"object": "list", "data": data}))
 }
 
-async fn synthesize_ws(State(state): State<ServerState>, ws: WebSocketUpgrade) -> Response {
-    ws.max_message_size(MAX_REQUEST_BYTES)
-        .max_frame_size(MAX_REQUEST_BYTES)
-        .on_upgrade(move |socket| websocket_session(socket, state))
+async fn expressions(State(state): State<ServerState>) -> Json<Value> {
+    let profiles = state
+        .active()
+        .map(|active| active.expressions)
+        .unwrap_or_default();
+    let data: Vec<_> = profiles
+        .into_iter()
+        .map(|id| json!({"id": id, "mode": "reference"}))
+        .collect();
+    Json(json!({"object": "list", "data": data}))
+}
+
+async fn voices(State(state): State<ServerState>) -> Json<Value> {
+    let active = state.active();
+    let mut data = Vec::new();
+    for (id, entry) in &state.catalog.models {
+        for voice in entry.voices.keys() {
+            data.push(json!({
+                "id": voice, "model": id,
+                "active": active.as_ref().is_some_and(|a| a.selection.model == *id && a.selection.voice == *voice),
+            }));
+        }
+    }
+    Json(json!({"object": "list", "data": data}))
 }
 
 async fn send(socket: &mut WebSocket, message: Message) -> bool {
@@ -235,6 +540,10 @@ async fn send(socket: &mut WebSocket, message: Message) -> bool {
         timeout(SOCKET_TIMEOUT, socket.send(message)).await,
         Ok(Ok(()))
     )
+}
+
+async fn send_json(socket: &mut WebSocket, value: &Value) -> bool {
+    send(socket, Message::Text(value.to_string().into())).await
 }
 
 async fn finish_close(socket: &mut WebSocket) {
@@ -245,7 +554,24 @@ async fn finish_close(socket: &mut WebSocket) {
     .await;
 }
 
-async fn read_request(socket: &mut WebSocket) -> Option<Result<SpeechRequest, ApiError>> {
+async fn close_session(socket: &mut WebSocket, terminal: Result<Option<Value>, ApiError>) {
+    let terminal = match terminal {
+        Ok(Some(event)) => event,
+        Ok(None) => return,
+        Err(error) => json!({"type": "error", "code": error.code, "message": error.message}),
+    };
+    let close = CloseFrame {
+        code: close_code::NORMAL,
+        reason: "".into(),
+    };
+    if send_json(socket, &terminal).await && send(socket, Message::Close(Some(close))).await {
+        finish_close(socket).await;
+    }
+}
+
+async fn read_request<T: serde::de::DeserializeOwned>(
+    socket: &mut WebSocket,
+) -> Option<Result<T, ApiError>> {
     loop {
         match socket.recv().await? {
             Ok(Message::Text(text)) => {
@@ -265,7 +591,20 @@ async fn read_request(socket: &mut WebSocket) -> Option<Result<SpeechRequest, Ap
     }
 }
 
-async fn stream_audio(
+fn pcm_bytes(pcm: Vec<i16>) -> Vec<u8> {
+    pcm.into_iter().flat_map(i16::to_le_bytes).collect()
+}
+
+async fn upgrade(State(state): State<ServerState>, ws: WebSocketUpgrade) -> Response {
+    ws.max_message_size(MAX_REQUEST_BYTES)
+        .max_frame_size(MAX_REQUEST_BYTES)
+        .on_upgrade(move |mut socket| async move {
+            let terminal = legacy_stream(&mut socket, &state).await;
+            close_session(&mut socket, terminal).await;
+        })
+}
+
+async fn legacy_stream(
     socket: &mut WebSocket,
     state: &ServerState,
 ) -> Result<Option<Value>, ApiError> {
@@ -278,20 +617,15 @@ async fn stream_audio(
             ))
         }
     };
-    let mut synthesis = state.start(request)?;
-    let started = json!({
-        "type": "start",
-        "sample_rate": state.sample_rate(),
-        "channels": 1,
-        "pcm_format": "s16le",
-        "streaming": state.model.streaming,
-    });
-    if !send(socket, Message::Text(started.to_string().into())).await {
+    let mut synthesis = state.start_text(request)?;
+    if !send_json(socket, &synthesis.metadata()).await {
         return Ok(None);
     }
-
+    let cancel = synthesis.cancelled.clone();
     loop {
         tokio::select! {
+            biased;
+            _ = cancel.wait() => return Ok(Some(json!({"type": "cancelled"}))),
             incoming = socket.recv() => match incoming {
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                 Some(Ok(Message::Text(text))) if matches!(
@@ -308,108 +642,212 @@ async fn stream_audio(
                 Some(Err(_)) | None => return Ok(None),
             },
             audio = synthesis.audio.recv() => match audio {
-                Some(pcm) => {
-                    let bytes: Vec<_> = pcm.into_iter().flat_map(i16::to_le_bytes).collect();
-                    if !send(socket, Message::Binary(bytes.into())).await {
+                Some(Output::Audio(pcm)) => {
+                    if !send(socket, Message::Binary(pcm_bytes(pcm).into())).await {
                         return Ok(None);
                     }
                 }
-                None => {
-                    let samples = synthesis.finish().await?;
-                    return Ok(Some(json!({"type": "done", "samples": samples})));
-                }
-            },
+                Some(Output::Flushed(_)) => unreachable!("legacy requests cannot flush"),
+                None => return Ok(Some(json!({"type": "done", "samples": synthesis.finish().await?}))),
+            }
         }
     }
 }
 
-async fn websocket_session(mut socket: WebSocket, state: ServerState) {
-    let terminal = match stream_audio(&mut socket, &state).await {
-        Ok(Some(event)) => event,
-        Ok(None) => return,
-        Err(error) => json!({"type": "error", "code": error.code, "message": error.message}),
+fn run_job(session: &mut Session, mut job: Job, stopping: &AtomicBool) {
+    let cancelled = || job.cancelled.is_cancelled() || stopping.load(Ordering::Relaxed);
+    let mut synthesize = |text: &str, expression: Option<&str>| {
+        session.synthesize_with_expression(
+            text,
+            job.language.as_deref(),
+            expression.or(job.expression.as_deref()),
+            &cancelled,
+            |pcm| {
+                job.audio
+                    .blocking_send(Output::Audio(pcm.to_vec()))
+                    .map_err(|_| SessionError::Cancelled)
+            },
+        )
     };
-    let close = CloseFrame {
-        code: close_code::NORMAL,
-        reason: "".into(),
+    let result = match &mut job.input {
+        Input::Text(text) => synthesize(text, None),
+        Input::Segments(segments) => segments.iter().try_fold(0, |samples, segment| {
+            Ok(samples + synthesize(&segment.text, segment.expression.as_deref())?)
+        }),
+        Input::Fragments(fragments) => (|| {
+            let mut samples = 0;
+            while let Some(fragment) = fragments.blocking_recv() {
+                if cancelled() {
+                    return Err(SessionError::Cancelled);
+                }
+                match fragment {
+                    Fragment::Text(text) => samples += synthesize(&text, None)?,
+                    Fragment::Flush => job
+                        .audio
+                        .blocking_send(Output::Flushed(samples))
+                        .map_err(|_| SessionError::Cancelled)?,
+                }
+            }
+            Ok(samples)
+        })(),
     };
-    if send(&mut socket, Message::Text(terminal.to_string().into())).await
-        && send(&mut socket, Message::Close(Some(close))).await
-    {
-        finish_close(&mut socket).await;
-    }
-}
-
-fn run_job(session: &mut Session, job: Job, stopping: &AtomicBool) {
-    let cancelled = || job.cancelled.load(Ordering::Relaxed) || stopping.load(Ordering::Relaxed);
-    let result = session.synthesize(
-        &job.request.text,
-        job.request.language.as_deref(),
-        &cancelled,
-        |pcm| {
-            job.audio
-                .blocking_send(pcm.to_vec())
-                .map_err(|_| SessionError::Cancelled)
-        },
-    );
-    drop(job.permit);
     let _ = job.done.send(result);
 }
 
+struct Loader {
+    catalog: Arc<Catalog>,
+    options: SessionOptions,
+    warmup: Option<String>,
+    stopping: Arc<AtomicBool>,
+}
+
+impl Loader {
+    fn load(&self, model: Model, selection: &Selection) -> SessionResult<(ActiveModel, Session)> {
+        let device = self.catalog.device(selection, self.options.device);
+        let options = SessionOptions {
+            device,
+            ..self.options.clone()
+        };
+        let cancelled = || self.stopping.load(Ordering::Relaxed);
+        let mut session = Session::load(model, &options, &cancelled)?;
+        if let Some(text) = &self.warmup {
+            session.synthesize(text, None, &cancelled, |_| Ok(()))?;
+        }
+        let info = session.info().clone();
+        let expressions = session.expressions();
+        Ok((
+            ActiveModel {
+                selection: selection.clone(),
+                device,
+                info,
+                expressions,
+            },
+            session,
+        ))
+    }
+
+    fn activate(
+        &self,
+        target: Selection,
+        current: &mut Option<Session>,
+        active: &RwLock<Option<ActiveModel>>,
+    ) -> SessionResult<ActiveModel> {
+        let model = Model::open(self.catalog.path(&target))?;
+        let previous = active.write().expect("active model lock").take();
+        drop(current.take());
+        match self.load(model, &target) {
+            Ok((model, session)) => {
+                *current = Some(session);
+                *active.write().expect("active model lock") = Some(model.clone());
+                Ok(model)
+            }
+            Err(error) => {
+                if let Some(previous) = previous {
+                    let selection = previous.selection;
+                    match Model::open(self.catalog.path(&selection))
+                        .and_then(|model| self.load(model, &selection))
+                    {
+                        Ok((restored, session)) => {
+                            *current = Some(session);
+                            *active.write().expect("active model lock") = Some(restored);
+                        }
+                        Err(rollback) => eprintln!(
+                            "alice-tts serve: restoring previous model failed: {rollback}"
+                        ),
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+}
+
 pub(super) fn run(
-    model: Model,
+    path: PathBuf,
+    use_catalog: bool,
     options: SessionOptions,
     warmup: Option<String>,
     bind: SocketAddr,
 ) -> SessionResult<()> {
+    let catalog = Arc::new(if use_catalog {
+        Catalog::open(&path)?
+    } else {
+        Catalog::single(path)
+    });
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     let listener = runtime.block_on(TcpListener::bind(bind))?;
     let address = listener.local_addr()?;
-    let (jobs, mut pending) = mpsc::channel(1);
-    let (ready, startup) = std::sync::mpsc::sync_channel::<SessionResult<ModelInfo>>(1);
+    let (work, mut pending) = mpsc::channel(1);
+    let (ready, startup) = std::sync::mpsc::sync_channel::<SessionResult<()>>(1);
     let stopping = Arc::new(AtomicBool::new(false));
-    let worker_stopping = stopping.clone();
-    let device = options.device;
-    // Keep model creation, all inference, and runtime teardown on one thread.
+    let active = Arc::new(RwLock::new(None));
+    let worker_active = active.clone();
+    let loader = Loader {
+        catalog: catalog.clone(),
+        options,
+        warmup,
+        stopping: stopping.clone(),
+    };
+    // Model creation, inference, and teardown stay on one thread.
     let worker = std::thread::Builder::new()
         .name("alice-tts-inference".into())
         .spawn(move || {
-            let load = || {
-                let mut session = Session::load(model, &options, &|| false)?;
-                if let Some(text) = warmup {
-                    session.synthesize(&text, None, &|| false, |_| Ok(()))?;
-                }
-                Ok(session)
-            };
-            let mut session = match load() {
-                Ok(session) => session,
-                Err(error) => {
-                    let _ = ready.send(Err(error));
-                    return;
-                }
-            };
-            if ready.send(Ok(session.info().clone())).is_err() {
+            let mut session = None;
+            let result = loader
+                .activate(loader.catalog.initial(), &mut session, &worker_active)
+                .map(|_| ());
+            let loaded = result.is_ok();
+            if ready.send(result).is_err() || !loaded {
                 return;
             }
-            while let Some(job) = pending.blocking_recv() {
-                run_job(&mut session, job, &worker_stopping);
+            while let Some(work) = pending.blocking_recv() {
+                match work {
+                    Work::Synthesis(job) => {
+                        if let Some(session) = &mut session {
+                            run_job(session, job, &loader.stopping);
+                        } else {
+                            let _ = job.done.send(Err(invalid("no model is available")));
+                        }
+                    }
+                    Work::Activate {
+                        selection,
+                        done,
+                        _permit,
+                    } => {
+                        let _ = done.send(loader.activate(selection, &mut session, &worker_active));
+                    }
+                }
             }
         })?;
-    let model = startup
+    startup
         .recv()
         .map_err(|_| invalid("model worker stopped during startup"))??;
     let state = ServerState {
-        model: Arc::new(model),
-        device,
-        jobs,
+        catalog,
+        active,
+        work,
         available: Arc::new(Semaphore::new(1)),
+        ids: Arc::new(AtomicU64::new(1)),
+        running: Arc::new(Mutex::new(None)),
     };
     let app = Router::new()
+        .route("/", get(ui::index))
+        .route("/ui/style.css", get(ui::style))
+        .route("/ui/app.js", get(ui::script))
         .route("/healthz", get(health))
-        .route("/v1/tts", post(synthesize_http))
-        .route("/v1/tts/ws", get(synthesize_ws))
+        .route("/health", get(health))
+        .route("/v1/capabilities", get(capabilities))
+        .route("/v1/models", get(models))
+        .route("/v1/models/activate", post(activate))
+        .route("/v1/voices", get(voices))
+        .route("/v1/expressions", get(expressions))
+        .route("/v1/tts", post(speech::legacy_wav))
+        .route("/v1/tts/ws", get(upgrade))
+        .route("/v1/audio/speech", post(speech::synthesize))
+        .route("/v1/audio/cancel", post(speech::cancel))
+        .route("/v1/audio/sessions/ws", get(incremental::upgrade))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .with_state(state);
     eprintln!("alice-tts listening on http://{address}");

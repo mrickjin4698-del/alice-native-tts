@@ -1,0 +1,7 @@
+{
+  "model": {
+    "version": "v2ProPlus",
+    "upsample_initial_channel": 768,
+    "upsample_kernel_sizes": [20, 16, 8, 2, 2]
+  }
+}

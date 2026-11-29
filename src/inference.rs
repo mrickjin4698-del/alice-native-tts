@@ -1,5 +1,8 @@
 #[cfg(feature = "r2-trt-native")]
 use crate::native_trt::NativeTrtGpt;
+#[cfg(feature = "raw-checkpoint")]
+use crate::session::ModelFamily;
+use crate::session::ReferenceProfile;
 use crate::{
     audio, check,
     frontend::Frontend,
@@ -23,6 +26,7 @@ use ort::{
     session::{Session, SessionInputValue},
     value::{DynValue, Tensor},
 };
+use std::collections::BTreeMap;
 #[cfg(feature = "r0-profiling")]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
@@ -1106,6 +1110,15 @@ pub struct NativeTts {
     step_cache_layout: GptStepCacheLayout,
     sovits: Session,
     first_sovits: Option<Session>,
+    reference: Conditioning,
+    selected_reference: String,
+    alternate_references: BTreeMap<String, Conditioning>,
+    streaming: bool,
+    #[cfg(feature = "r0-profiling")]
+    ort_profiling: bool,
+}
+
+struct Conditioning {
     prompts: Tensor<i64>,
     #[cfg(feature = "r2-trt-native")]
     prompt_ids: Vec<i64>,
@@ -1114,9 +1127,81 @@ pub struct NativeTts {
     reference_phones: Vec<i64>,
     reference_features: Vec<f32>,
     prompt_tokens: usize,
-    streaming: bool,
-    #[cfg(feature = "r0-profiling")]
-    ort_profiling: bool,
+}
+
+struct ReferenceSessions {
+    ssl: Session,
+    vq: Session,
+    spectrogram: Session,
+    speaker: Session,
+}
+
+impl ReferenceSessions {
+    fn prepare(
+        &mut self,
+        frontend: &mut Frontend,
+        path: &Path,
+        text: &str,
+        cancel: &impl Fn() -> bool,
+    ) -> Result<Conditioning> {
+        check(cancel)?;
+        let trace = LoadTrace::begin("read_reference_audio");
+        let (wav16, wav32) = audio::reference(path)?;
+        drop(trace);
+        let trace = LoadTrace::begin("frontend_reference_process");
+        let (reference_phones, reference_features) = frontend.process(text, cancel)?;
+        drop(trace);
+        check(cancel)?;
+        let mut padded = wav16.clone();
+        padded.resize(padded.len() + 4800, 0.0);
+        let trace = LoadTrace::begin("reference_ssl_inference");
+        let mut ssl = self
+            .ssl
+            .run(ort::inputs! {"audio" => tf(vec![1, padded.len()], padded)?})?;
+        let content = take(&mut ssl, "last_hidden_state")?;
+        drop(trace);
+        check(cancel)?;
+        let trace = LoadTrace::begin("reference_vq_inference");
+        let vq = self.vq.run(ort::inputs! {"ssl_content" => &content})?;
+        let (_, codes) = vq
+            .get("codes")
+            .ok_or_else(|| invalid("incompatible VQ output"))?
+            .try_extract_tensor::<i64>()?;
+        let prompt_tokens = codes.len();
+        if reference_phones.len() + prompt_tokens + 32 >= 512 {
+            return Err(invalid("reference exceeds KV cache budget"));
+        }
+        let prompt_ids = codes.to_vec();
+        let prompts = ti(vec![1, prompt_tokens], prompt_ids.clone())?;
+        drop(trace);
+        let trace = LoadTrace::begin("reference_spectrogram_inference");
+        let spec = take(
+            &mut self
+                .spectrogram
+                .run(ort::inputs! {"audio" => tf(vec![1, wav32.len()], wav32)?})?,
+            "spectrogram",
+        )?;
+        drop(trace);
+        check(cancel)?;
+        let trace = LoadTrace::begin("reference_speaker_inference");
+        let sv = take(
+            &mut self
+                .speaker
+                .run(ort::inputs! {"audio" => tf(vec![1, wav16.len()], wav16)?})?,
+            "sv_embedding",
+        )?;
+        drop(trace);
+        Ok(Conditioning {
+            prompts,
+            #[cfg(feature = "r2-trt-native")]
+            prompt_ids,
+            spec,
+            sv,
+            reference_phones,
+            reference_features,
+            prompt_tokens,
+        })
+    }
 }
 
 enum VoiceSource {
@@ -1216,6 +1301,7 @@ impl NativeTts {
             &reference_path,
             reference_text,
             VoiceSource::Pack,
+            &BTreeMap::new(),
             cancel,
         )
     }
@@ -1225,7 +1311,9 @@ impl NativeTts {
         config: &Config,
         gpt: &Path,
         sovits: &Path,
+        family: ModelFamily,
         precision: NativePrecision,
+        profiles: &BTreeMap<String, ReferenceProfile>,
         cancel: &impl Fn() -> bool,
     ) -> Result<Self> {
         let (Some(reference), Some(transcript)) = (
@@ -1236,12 +1324,14 @@ impl NativeTts {
                 "checkpoint requires a reference WAV and transcript",
             ));
         };
-        let graphs = crate::checkpoint_native::VoiceGraphs::open(gpt, sovits, precision, cancel)?;
+        let graphs =
+            crate::checkpoint_native::VoiceGraphs::open(gpt, sovits, family, precision, cancel)?;
         Self::load_resolved(
             config,
             reference,
             transcript,
             VoiceSource::Checkpoint(Box::new(graphs)),
+            profiles,
             cancel,
         )
     }
@@ -1251,13 +1341,12 @@ impl NativeTts {
         reference_path: &Path,
         reference_text: &str,
         mut voice: VoiceSource,
+        profiles: &BTreeMap<String, ReferenceProfile>,
         cancel: &impl Fn() -> bool,
     ) -> Result<Self> {
         let dir = &config.model_dir;
         check(cancel)?;
-        let _trace = LoadTrace::begin("read_reference_audio");
-        let (wav16, wav32) = audio::reference(reference_path)?;
-        drop(_trace);
+
         let frontend_backend = non_gpt_backend(config.backend);
         let frontend_session_backend = frontend_execution_backend(config.backend)?;
         #[cfg(feature = "r2-trt-native")]
@@ -1284,55 +1373,24 @@ impl NativeTts {
         let mut frontend = Frontend::load(dir, frontend_session_backend)?;
         drop(_trace);
         check(cancel)?;
-        let _trace = LoadTrace::begin("frontend_reference_process");
-        let (reference_phones, reference_features) = frontend.process(reference_text, cancel)?;
-        drop(_trace);
-        let _trace = LoadTrace::begin("reference_cpu_session_load");
-        let mut ssl = open(dir, "ssl")?;
-        check(cancel)?;
-        let mut vq = voice.open(dir, "vq_encoder", Backend::Cpu, cancel)?;
-        check(cancel)?;
-        let mut spectrogram = open(dir, "spectrogram")?;
-        check(cancel)?;
-        let mut speaker = open(dir, "sv_embedding")?;
-        drop(_trace);
-        check(cancel)?;
-        let mut padded = wav16.clone();
-        padded.resize(padded.len() + 4800, 0.0);
-        let _trace = LoadTrace::begin("reference_ssl_inference");
-        let mut ssl_out = ssl.run(ort::inputs! {"audio"=>tf(vec![1,padded.len()],padded)?})?;
-        let content = take(&mut ssl_out, "last_hidden_state")?;
-        drop(_trace);
-        check(cancel)?;
-        let _trace = LoadTrace::begin("reference_vq_inference");
-        let vq_out = vq.run(ort::inputs! {"ssl_content"=>&content})?;
-        let (_, codes) = vq_out
-            .get("codes")
-            .ok_or_else(|| invalid("incompatible VQ output"))?
-            .try_extract_tensor::<i64>()?;
-        let prompt_tokens = codes.len();
-        let prompt_ids = codes.to_vec();
-        let prompts = ti(vec![1, prompt_tokens], prompt_ids.clone())?;
-        drop(_trace);
-        let _trace = LoadTrace::begin("reference_spectrogram_inference");
-        let spec = take(
-            &mut spectrogram.run(ort::inputs! {"audio"=>tf(vec![1,wav32.len()],wav32)?})?,
-            "spectrogram",
-        )?;
-        drop(_trace);
-        check(cancel)?;
-        let _trace = LoadTrace::begin("reference_speaker_inference");
-        let sv = take(
-            &mut speaker.run(ort::inputs! {"audio"=>tf(vec![1,wav16.len()],wav16)?})?,
-            "sv_embedding",
-        )?;
-        drop(_trace);
-        check(cancel)?;
-        // Reference-only sessions can release their weights before GPT/VITS load.
-        drop(vq_out);
-        drop(ssl_out);
-        drop(content);
-        drop((ssl, vq, spectrogram, speaker));
+        let trace = LoadTrace::begin("reference_cpu_session_load");
+        let mut reference_sessions = ReferenceSessions {
+            ssl: open(dir, "ssl")?,
+            vq: voice.open(dir, "vq_encoder", Backend::Cpu, cancel)?,
+            spectrogram: open(dir, "spectrogram")?,
+            speaker: open(dir, "sv_embedding")?,
+        };
+        drop(trace);
+        let reference =
+            reference_sessions.prepare(&mut frontend, reference_path, reference_text, cancel)?;
+        let mut alternate_references = BTreeMap::new();
+        for (id, profile) in profiles {
+            let prepared =
+                reference_sessions.prepare(&mut frontend, &profile.audio, &profile.text, cancel)?;
+            alternate_references.insert(id.clone(), prepared);
+        }
+        // Release reference-only executors before loading GPT and VITS.
+        drop(reference_sessions);
         #[cfg(feature = "r2-trt-native")]
         let native_trt_gpt = if native_trt_enabled {
             check(cancel)?;
@@ -1436,9 +1494,6 @@ impl NativeTts {
             voice.open(dir, "sovits_stream", vocoder_backend, cancel)
         })?;
         check(cancel)?;
-        if reference_phones.len() + prompt_tokens + 32 >= 512 {
-            return Err(invalid("reference exceeds KV cache budget"));
-        }
         Ok(Self {
             model_dir: dir.to_owned(),
             vocoder_backend,
@@ -1460,18 +1515,38 @@ impl NativeTts {
             step_cache_layout,
             sovits,
             first_sovits,
-            prompts,
-            #[cfg(feature = "r2-trt-native")]
-            prompt_ids,
-            spec,
-            sv,
-            reference_phones,
-            reference_features,
-            prompt_tokens,
+            reference,
+            selected_reference: "default".into(),
+            alternate_references,
             streaming: config.streaming,
             #[cfg(feature = "r0-profiling")]
             ort_profiling: std::env::var_os("ALICE_NATIVE_TTS_ORT_PROFILE_DIR").is_some(),
         })
+    }
+
+    pub(crate) fn frontend(&mut self) -> &mut Frontend {
+        &mut self.frontend
+    }
+
+    pub(crate) fn reference_profiles(&self) -> Vec<String> {
+        let mut ids: Vec<_> = self.alternate_references.keys().cloned().collect();
+        ids.push(self.selected_reference.clone());
+        ids.retain(|id| id != "default");
+        ids.sort_unstable();
+        ids
+    }
+
+    pub(crate) fn select_reference(&mut self, id: &str) -> Result<()> {
+        if id != self.selected_reference {
+            let next = self
+                .alternate_references
+                .remove(id)
+                .ok_or_else(|| invalid(format!("unknown reference profile {id}")))?;
+            let previous = std::mem::replace(&mut self.reference, next);
+            let previous_id = std::mem::replace(&mut self.selected_reference, id.to_owned());
+            self.alternate_references.insert(previous_id, previous);
+        }
+        Ok(())
     }
 
     /// Explicitly closes the opt-in ORT profiles and returns their file paths.
@@ -1770,9 +1845,9 @@ impl NativeTts {
         let frontend_ms = started.elapsed().as_secs_f64() * 1000.0;
         let gpt_prefill_event = profile.start_event();
         let started = Instant::now();
-        let n = self.reference_phones.len() + phones.len();
+        let n = self.reference.reference_phones.len() + phones.len();
         let budget = 512usize
-            .checked_sub(n + self.prompt_tokens)
+            .checked_sub(n + self.reference.prompt_tokens)
             .ok_or_else(|| {
                 invalid("sentence exceeds KV cache budget; split into shorter sentences")
             })?;
@@ -1782,7 +1857,7 @@ impl NativeTts {
             ));
         }
         let mut all_phones = profile.measure(ProfilePhase::GptEncoderInput, || {
-            self.reference_phones.clone()
+            self.reference.reference_phones.clone()
         });
         profile.measure(ProfilePhase::HostDataCopy, || {
             all_phones.extend_from_slice(&phones);
@@ -1791,18 +1866,19 @@ impl NativeTts {
             profile.measure(ProfilePhase::GptEncoderInput, || vec![0.0; 1024 * n]);
         profile.measure(ProfilePhase::HostDataCopy, || {
             for row in 0..1024 {
-                let r = self.reference_phones.len();
+                let r = self.reference.reference_phones.len();
                 let t = phones.len();
                 all_features[row * n..row * n + r]
-                    .copy_from_slice(&self.reference_features[row * r..(row + 1) * r]);
+                    .copy_from_slice(&self.reference.reference_features[row * r..(row + 1) * r]);
                 all_features[row * n + r..(row + 1) * n]
                     .copy_from_slice(&features[row * t..(row + 1) * t]);
             }
         });
         #[cfg(feature = "r0-profiling")]
         profile.add_input_copy_bytes(
-            (self.reference_phones.len() + phones.len()) * std::mem::size_of::<i64>()
-                + (self.reference_features.len() + features.len()) * std::mem::size_of::<f32>(),
+            (self.reference.reference_phones.len() + phones.len()) * std::mem::size_of::<i64>()
+                + (self.reference.reference_features.len() + features.len())
+                    * std::mem::size_of::<f32>(),
         );
         check(cancel)?;
         let (mut values, mut ids, x_len, y_len, mut kv_cache) = if self.native_trt_gpt_active() {
@@ -1815,7 +1891,7 @@ impl NativeTts {
                 runner.reset();
                 let (raw_values, raw_ids, raw_x_len, raw_y_len) = {
                     profile.measure(ProfilePhase::GptEncoderRun, || {
-                        runner.run_encoder(&all_phones, &self.prompt_ids, &all_features)
+                        runner.run_encoder(&all_phones, &self.reference.prompt_ids, &all_features)
                     })?
                 };
                 let (values, ids, x_len, y_len) =
@@ -1828,7 +1904,7 @@ impl NativeTts {
                             ti(vec![1], vec![raw_y_len])?.into_dyn(),
                         ))
                     })?;
-                validate_gpt_lengths(&x_len, &y_len, n, self.prompt_tokens)?;
+                validate_gpt_lengths(&x_len, &y_len, n, self.reference.prompt_tokens)?;
                 (values, ids, x_len, y_len, GptKvCache::TensorRtNative)
             }
             #[cfg(not(feature = "r2-trt-native"))]
@@ -1852,11 +1928,11 @@ impl NativeTts {
                                 .as_mut()
                                 .ok_or_else(|| invalid("CUDA GPT Encoder Session is missing"))?,
                             phoneme_ids,
-                            &self.prompts,
+                            &self.reference.prompts,
                             bert_feature,
                         )
                     })?;
-                validate_gpt_lengths(&x_len, &y_len, n, self.prompt_tokens)?;
+                validate_gpt_lengths(&x_len, &y_len, n, self.reference.prompt_tokens)?;
                 let cache = match self.step_cache_layout {
                     GptStepCacheLayout::Abi1Packed => GptKvCache::CudaAbi1PingPong {
                         key: k,
@@ -1888,7 +1964,7 @@ impl NativeTts {
             let mut out = profile.measure(ProfilePhase::GptEncoderRun, || {
                 enc.run(ort::inputs! {
                 "phoneme_ids" => phoneme_ids,
-                "prompts" => &self.prompts,
+                "prompts" => &self.reference.prompts,
                 "bert_feature" => bert_feature
                 })
             })?;
@@ -1896,7 +1972,7 @@ impl NativeTts {
             let (x_len, y_len) = profile.measure(ProfilePhase::GptEncoderOutput, || {
                 Ok::<_, crate::Error>((take(&mut out, "x_len")?, take(&mut out, "y_len")?))
             })?;
-            validate_gpt_lengths(&x_len, &y_len, n, self.prompt_tokens)?;
+            validate_gpt_lengths(&x_len, &y_len, n, self.reference.prompt_tokens)?;
             let (values, ids, k, v) = profile.measure(ProfilePhase::GptEncoderOutput, || {
                 Ok::<_, crate::Error>((
                     take(&mut out, "topk_values")?,
@@ -2186,8 +2262,8 @@ impl NativeTts {
                         &mut self.sovits,
                         &tokens,
                         &phones,
-                        &self.spec,
-                        &self.sv,
+                        &self.reference.spec,
+                        &self.reference.sv,
                         false,
                         cuda_vits_active,
                         cancel,
@@ -2243,8 +2319,8 @@ impl NativeTts {
                         session,
                         &tokens,
                         &phones,
-                        &self.spec,
-                        &self.sv,
+                        &self.reference.spec,
+                        &self.reference.sv,
                         false,
                         cuda_vits_active,
                         cancel,
@@ -2398,8 +2474,8 @@ impl NativeTts {
                 &mut self.sovits,
                 &tokens,
                 &phones,
-                &self.spec,
-                &self.sv,
+                &self.reference.spec,
+                &self.reference.sv,
                 true,
                 cuda_vits_active,
                 cancel,
@@ -2418,8 +2494,8 @@ impl NativeTts {
                 self.sovits.run(ort::inputs! {
                     "pred_semantic" => pred_semantic,
                     "text_seq" => text_seq,
-                    "refer_spec" => &self.spec,
-                    "sv_emb" => &self.sv,
+                    "refer_spec" => &self.reference.spec,
+                    "sv_emb" => &self.reference.sv,
                     "noise_scale" => noise_scale
                 })
             })?;

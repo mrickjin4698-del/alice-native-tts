@@ -1,0 +1,36 @@
+{"id":"zh-dialogue","language":"zh","scene":"calm","text":"我知道了，接下来交给我。"}
+{"id":"zh-question","language":"zh","scene":"question","text":"你刚才是说，周三上午见吗？"}
+{"id":"zh-exclaim","language":"zh","scene":"joy","text":"太好了，我们终于赶上末班车了！"}
+{"id":"zh-numbers","language":"zh","scene":"numbers","text":"请在十四点三十五分前，把三点五公斤的包裹送到二号柜台。"}
+{"id":"zh-names","language":"zh","scene":"names","text":"下一站是重庆北站，请从右侧车门下车。"}
+{"id":"zh-long","language":"zh","scene":"narration","text":"清晨的列车沿河缓缓驶过田野。等你回到办公室，我们先看昨天整理的资料，再一起确定下午的安排。"}
+{"id":"zh-reassure","language":"zh","scene":"reassurance","text":"别着急，先坐下来喝口水。等你准备好了，我们再慢慢聊。"}
+{"id":"zh-sad","language":"zh","scene":"sadness","text":"今天就到这儿吧，没能和你道别，我心里还是有些难过。"}
+{"id":"zh-urgent","language":"zh","scene":"urgency","text":"请马上停下来，前面正在施工，右边有安全通道！"}
+{"id":"zh-list","language":"zh","scene":"phrasing","text":"桌上有一杯茶、一张地图，还有一封从哈尔滨寄来的信。"}
+{"id":"zh-mixed","language":"zh","scene":"code_switch","text":"周一请把 Alice 项目的新版本发给大家，再确认 GPU 测试是否结束。"}
+{"id":"zh-soft","language":"zh","scene":"quiet","text":"孩子已经睡着了，我们放轻脚步，把门轻轻带上。"}
+{"id":"en-dialogue","language":"en","scene":"calm","text":"I understand. I'll take it from here."}
+{"id":"en-question","language":"en","scene":"question","text":"Did you say we should meet on Wednesday morning?"}
+{"id":"en-exclaim","language":"en","scene":"joy","text":"Fantastic, we caught the last train!"}
+{"id":"en-numbers","language":"en","scene":"numbers","text":"Bring three point five kilos to counter two before two thirty-five."}
+{"id":"en-names","language":"en","scene":"names","text":"Alice left a message for Maya at the station in Edinburgh."}
+{"id":"en-long","language":"en","scene":"narration","text":"At dawn the train followed the river past farms and quiet towns. Back at the office, we'll review the notes and decide what to do next."}
+{"id":"en-reassure","language":"en","scene":"reassurance","text":"Take your time. We can talk when you're ready."}
+{"id":"en-sad","language":"en","scene":"sadness","text":"I wish I had been there to say goodbye."}
+{"id":"en-urgent","language":"en","scene":"urgency","text":"Stop here, please. The path ahead is closed!"}
+{"id":"en-list","language":"en","scene":"phrasing","text":"On the desk is a cup of tea, a folded map, and a letter."}
+{"id":"en-homographs","language":"en","scene":"homographs","text":"Please record the new record before you leave."}
+{"id":"en-soft","language":"en","scene":"quiet","text":"The baby is asleep. Could you close the door gently?"}
+{"id":"ja-dialogue","language":"ja","scene":"calm","text":"わかりました。あとは私に任せてください。"}
+{"id":"ja-question","language":"ja","scene":"question","text":"水曜日の朝に会う、ということでしょうか？"}
+{"id":"ja-exclaim","language":"ja","scene":"joy","text":"やった、終電に間に合いました！"}
+{"id":"ja-numbers","language":"ja","scene":"numbers","text":"午後二時三十五分までに、三点五キロの荷物を二番窓口へ届けてください。"}
+{"id":"ja-names","language":"ja","scene":"names","text":"次は新大阪です。右側のドアが開きます。"}
+{"id":"ja-long","language":"ja","scene":"narration","text":"朝の列車が川沿いを走り、静かな町を通り抜けました。事務所に着いたら、昨日の資料を確認して、午後の予定を決めましょう。"}
+{"id":"ja-reassure","language":"ja","scene":"reassurance","text":"焦らなくて大丈夫です。気持ちが落ち着いたら、ゆっくり話してください。"}
+{"id":"ja-sad","language":"ja","scene":"sadness","text":"最後にお別れを言えなかったことが、今でも少し悲しいです。"}
+{"id":"ja-urgent","language":"ja","scene":"urgency","text":"すぐに止まってください！この先は工事中です。"}
+{"id":"ja-list","language":"ja","scene":"phrasing","text":"机の上にはお茶、地図、それから札幌から届いた手紙があります。"}
+{"id":"ja-code-switch","language":"ja","scene":"code_switch","text":"Alice の新しいバージョンを用意して、GPU のテスト結果を確認してください。"}
+{"id":"ja-soft","language":"ja","scene":"quiet","text":"赤ちゃんが眠っています。そっとドアを閉めてもらえますか？"}

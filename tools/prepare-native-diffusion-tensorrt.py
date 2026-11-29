@@ -30,14 +30,16 @@ def profiles(pack):
     defaults = ["--noTF32", "--maxAuxStreams=0"]
     acoustic = ["--builderOptimizationLevel=2", "--memPoolSize=workspace:2048"]
     if family != "v3":
-        yield "target_features", [
-            f"codes:1x1x{tokens},phones:1x{phones}"
-            for tokens, phones in ((1, 1), (64, 24), (511, 511))
-        ], defaults + [
+        # The previous level-3 Dev plan faulted on valid shapes on RTX 5070 Ti.
+        target = acoustic if family == "v5dev" else [
             "--builderOptimizationLevel=3",
             "--memPoolSize=workspace:4096",
             "--tacticSources=-EDGE_MASK_CONVOLUTIONS,-JIT_CONVOLUTIONS",
         ]
+        yield "target_features", [
+            f"codes:1x1x{tokens},phones:1x{phones}"
+            for tokens, phones in ((1, 1), (64, 24), (511, 511))
+        ], defaults + target
     yield "vocoder", [
         f"mel:1x100x{frames}" for frames in (1, 256, 2048)
     ], defaults + acoustic

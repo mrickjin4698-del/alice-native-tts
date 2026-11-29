@@ -1,3 +1,5 @@
+#[path = "alice-tts/fx.rs"]
+mod fx;
 #[path = "alice-tts/synthesize.rs"]
 mod synthesize;
 #[path = "alice-tts/worker.rs"]
@@ -21,6 +23,7 @@ use std::path::PathBuf;
 
 const USAGE: &str = "\
 alice-tts inspect MODEL
+alice-tts fx --help
 alice-tts synthesize MODEL (--text TEXT | --text-file FILE) --output FILE
                      [--format wav|s16le] [--language LANG] [RUNTIME OPTIONS]
 alice-tts worker MODEL [--warmup-text TEXT] [RUNTIME OPTIONS]
@@ -29,12 +32,12 @@ alice-tts worker MODEL [--warmup-text TEXT] [RUNTIME OPTIONS]
 fn print_usage() {
     print!("{USAGE}");
     #[cfg(feature = "server")]
-    println!("alice-tts serve MODEL [--bind ADDRESS] [--warmup-text TEXT] [RUNTIME OPTIONS]");
+    println!("alice-tts serve MODEL | --catalog FILE [--bind ADDRESS] [--warmup-text TEXT] [RUNTIME OPTIONS]");
     #[cfg(feature = "pack-tools")]
     println!("alice-tts pack --help");
     print!(
         "
-MODEL is a native ONNX pack directory or a checkpoint manifest JSON file.
+MODEL is a native ONNX pack directory or a model manifest JSON file.
 SYNTHESIZE OPTIONS
   --text-file FILE       Read UTF-8 text. Use - for stdin.
   --output FILE          Write a new file. Use - for binary stdout.
@@ -42,7 +45,7 @@ SYNTHESIZE OPTIONS
 RUNTIME OPTIONS
   --device cpu|cuda|directml|tensor_rt|tensor_rt_native   Default cpu
   --gpt-sovits-root DIR   Local GPT-SoVITS installation for checkpoints
-  --python PATH          Interpreter for that installation
+  --python PATH          Interpreter for the local Python backend
 "
     );
     #[cfg(feature = "server")]
@@ -130,6 +133,7 @@ fn run() -> SessionResult<()> {
             println!("alice-tts {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
+        Some("fx") => return fx::run(args),
         #[cfg(feature = "pack-tools")]
         Some("pack") => return pack::run(args),
         #[cfg(not(feature = "pack-tools"))]
@@ -144,6 +148,15 @@ fn run() -> SessionResult<()> {
     let path = args
         .next()
         .ok_or_else(|| invalid("a model path is required"))?;
+    #[cfg(feature = "server")]
+    let catalog = command == "serve" && path == "--catalog";
+    #[cfg(feature = "server")]
+    let path = if catalog {
+        args.next()
+            .ok_or_else(|| invalid("--catalog requires a file"))?
+    } else {
+        path
+    };
     if path == "--help" || path == "-h" {
         print_usage();
         return Ok(());
@@ -185,18 +198,18 @@ fn run() -> SessionResult<()> {
                 "{command} receives text and language in requests"
             )));
         }
-        let model = Model::open(path)?;
         #[cfg(feature = "server")]
         if command == "serve" {
             return serve::run(
-                model,
+                path.into(),
+                catalog,
                 flags.runtime,
                 flags.warmup,
                 flags.bind.unwrap_or_else(|| ([127, 0, 0, 1], 8090).into()),
             );
         }
 
-        let mut session = Session::load(model, &flags.runtime, &|| false)?;
+        let mut session = Session::load(Model::open(path)?, &flags.runtime, &|| false)?;
         if let Some(text) = flags.warmup {
             session.synthesize(&text, None, &|| false, |_| Ok(()))?;
         }

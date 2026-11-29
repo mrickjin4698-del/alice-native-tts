@@ -2,7 +2,7 @@
 name = "alice-native-tts"
 version = "0.1.0"
 edition = "2021"
-description = "Standalone local GPT-SoVITS synthesis and streaming"
+description = "Standalone local speech synthesis and streaming"
 license = "Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/mrickjin4698-del/alice-native-tts"
@@ -15,7 +15,7 @@ resolver = "2"
 [features]
 raw-checkpoint = ["dep:half", "dep:prost", "dep:repugnant-pickle", "dep:zip", "ort/half"]
 pack-tools = ["dep:clap", "dep:ndarray", "dep:ndarray-npy", "dep:sha2"]
-server = ["dep:axum", "dep:tokio"]
+server = ["dep:axum", "dep:futures-util", "dep:tokio"]
 r0-profiling = []
 r1-gpt-step-v2 = []
 r1-r8-preview = []
@@ -36,8 +36,8 @@ clap = { version = "4", features = ["derive"], optional = true }
 ndarray = { version = "0.17", optional = true }
 ndarray-npy = { version = "0.10", default-features = false, features = ["compressed_npz"], optional = true }
 sha2 = { version = "0.10", optional = true }
-tempfile = "3"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"], optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
 base64 = "0.22"
 ort = { version = "=2.0.0-rc.12", features = ["ndarray"] }
 tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
@@ -46,6 +46,7 @@ serde_json = "1"
 hound = "3.5"
 thiserror = "2"
 regex = "1"
+tempfile = "3"
 
 [build-dependencies]
 cc = "1.4"

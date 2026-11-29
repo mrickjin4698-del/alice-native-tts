@@ -33,6 +33,7 @@ dependencies = [
  "base64 0.22.1",
  "cc",
  "clap",
+ "futures-util",
  "half",
  "hound",
  "ndarray",

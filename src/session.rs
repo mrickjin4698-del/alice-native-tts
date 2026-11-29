@@ -2,10 +2,15 @@
 
 mod checkpoint;
 mod diffusion;
+mod drama3;
+mod irodori;
+pub(crate) mod phonemizer;
+mod python_worker;
 
 use crate::{validate_pack, validate_streaming_pack, Backend, Config, Error, NativeTts, Pack};
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -55,6 +60,10 @@ pub enum ModelFamily {
     V5Turbo,
     #[serde(rename = "v5dev")]
     V5Dev,
+    #[serde(rename = "irodori")]
+    Irodori,
+    #[serde(rename = "drama3")]
+    Drama3,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -64,6 +73,9 @@ pub enum Runtime {
     #[cfg(feature = "raw-checkpoint")]
     NativeCheckpoint,
     GptSovitsCheckpoint,
+    IrodoriTts,
+    IrodoriTensorRt,
+    AudioCpp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -91,9 +103,13 @@ impl ModelInfo {
             Runtime::NativeOnnx => true,
             #[cfg(feature = "raw-checkpoint")]
             Runtime::NativeCheckpoint => true,
-            Runtime::GptSovitsCheckpoint => false,
+            Runtime::GptSovitsCheckpoint
+            | Runtime::IrodoriTts
+            | Runtime::IrodoriTensorRt
+            | Runtime::AudioCpp => false,
         };
-        (native && self.family == ModelFamily::V2Pro).then_some(NativeTts::MAX_TEXT_CHARS)
+        (native && matches!(self.family, ModelFamily::V2Pro | ModelFamily::V2ProPlus))
+            .then_some(NativeTts::MAX_TEXT_CHARS)
     }
 }
 
@@ -108,7 +124,7 @@ pub enum Device {
     TensorRtNative,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct SessionOptions {
     pub device: Device,
     pub gpt_sovits_root: Option<PathBuf>,
@@ -138,7 +154,21 @@ struct CheckpointManifest {
     bert: Option<PathBuf>,
     hubert: Option<PathBuf>,
     native_assets: Option<PathBuf>,
+    #[serde(default)]
+    reference_profiles: BTreeMap<String, ReferenceProfile>,
     native_precision: Option<NativePrecision>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReferenceProfile {
+    pub(crate) audio: PathBuf,
+    pub(crate) text: String,
+}
+
+#[derive(Deserialize)]
+struct ManifestFamily {
+    family: ModelFamily,
 }
 
 fn automatic_language() -> String {
@@ -171,9 +201,11 @@ enum ModelSource {
     #[cfg(feature = "raw-checkpoint")]
     NativeCheckpoint(PathBuf, Box<CheckpointManifest>),
     Checkpoint(Box<CheckpointManifest>),
+    Irodori(Box<irodori::Manifest>),
+    Drama3(Box<drama3::Manifest>),
 }
 
-/// A validated native pack directory or a schema-versioned checkpoint manifest.
+/// A validated native pack directory or a schema-versioned model manifest.
 pub struct Model {
     source: ModelSource,
     info: ModelInfo,
@@ -222,7 +254,23 @@ impl Model {
         let parent = path
             .parent()
             .ok_or_else(|| invalid("model manifest has no parent"))?;
-        let mut manifest: CheckpointManifest = serde_json::from_slice(&fs::read(&path)?)?;
+        let source = fs::read(&path)?;
+        let header: ManifestFamily = serde_json::from_slice(&source)?;
+        if header.family == ModelFamily::Irodori {
+            let manifest = irodori::Manifest::open(parent, &source)?;
+            return Ok(Self {
+                info: manifest.info(),
+                source: ModelSource::Irodori(Box::new(manifest)),
+            });
+        }
+        if header.family == ModelFamily::Drama3 {
+            let manifest = drama3::Manifest::open(parent, &source)?;
+            return Ok(Self {
+                info: manifest.info(),
+                source: ModelSource::Drama3(Box::new(manifest)),
+            });
+        }
+        let mut manifest: CheckpointManifest = serde_json::from_slice(&source)?;
         if manifest.schema_version != 1 {
             return Err(invalid("unsupported checkpoint manifest schema_version"));
         }
@@ -241,6 +289,9 @@ impl Model {
         if manifest.native_precision.is_some() && manifest.native_assets.is_none() {
             return Err(invalid("native_precision requires native_assets"));
         }
+        if !manifest.reference_profiles.is_empty() && manifest.native_assets.is_none() {
+            return Err(invalid("reference_profiles requires native_assets"));
+        }
         if let Some(assets) = manifest.native_assets.take() {
             #[cfg(not(feature = "raw-checkpoint"))]
             {
@@ -251,9 +302,9 @@ impl Model {
             }
             #[cfg(feature = "raw-checkpoint")]
             {
-                if manifest.family != ModelFamily::V2Pro {
+                if !matches!(manifest.family, ModelFamily::V2Pro | ModelFamily::V2ProPlus) {
                     return Err(invalid(
-                        "direct checkpoint inference currently supports v2Pro",
+                        "direct checkpoint inference supports v2Pro and v2ProPlus",
                     ));
                 }
                 if manifest.bert.is_some() || manifest.hubert.is_some() {
@@ -263,14 +314,31 @@ impl Model {
                     || !matches!(manifest.default_language.as_str(), "zh" | "en" | "auto")
                 {
                     return Err(invalid(
-                        "direct v2Pro checkpoint inference supports Mandarin and English",
+                        "direct checkpoint inference supports Mandarin and English",
                     ));
+                }
+                if manifest.reference_profiles.len() > 8 {
+                    return Err(invalid("at most eight reference profiles are supported"));
+                }
+                for (id, profile) in &mut manifest.reference_profiles {
+                    if id.is_empty()
+                        || id == "default"
+                        || id.len() > 64
+                        || !id
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+                        || profile.text.trim().is_empty()
+                    {
+                        return Err(invalid(format!("invalid reference profile {id}")));
+                    }
+                    profile.audio =
+                        existing_file(parent.join(&profile.audio), "profile reference audio")?;
                 }
                 let assets = parent.join(assets);
                 crate::checkpoint_native::validate_assets(&assets).map_err(native_error)?;
                 return Ok(Self {
                     info: ModelInfo {
-                        family: ModelFamily::V2Pro,
+                        family: manifest.family,
                         runtime: Runtime::NativeCheckpoint,
                         streaming: Streaming::SemanticTokens,
                         sample_rate: Some(32_000),
@@ -314,7 +382,8 @@ impl Model {
 enum Engine {
     Native(Box<NativeTts>),
     Diffusion(Box<diffusion::Session>),
-    Checkpoint(Box<checkpoint::Session>),
+    Python(Box<python_worker::Session>),
+    Drama3(Box<drama3::Session>),
 }
 
 fn native_backend(device: Device) -> SessionResult<Backend> {
@@ -326,6 +395,16 @@ fn native_backend(device: Device) -> SessionResult<Backend> {
 }
 
 /// A loaded model that owns its runtime and accepts one synthesis at a time.
+impl Engine {
+    fn frontend(&mut self) -> Option<&mut crate::frontend::Frontend> {
+        match self {
+            Self::Native(native) => Some(native.frontend()),
+            Self::Diffusion(diffusion) => Some(diffusion.frontend()),
+            Self::Python(_) | Self::Drama3(_) => None,
+        }
+    }
+}
+
 pub struct Session {
     engine: Engine,
     info: ModelInfo,
@@ -339,7 +418,7 @@ impl Session {
     ) -> SessionResult<Self> {
         check(cancelled)?;
         let mut info = model.info;
-        let engine = match model.source {
+        let mut engine = match model.source {
             ModelSource::Native(model_dir) => {
                 let config = Config {
                     model_dir,
@@ -359,9 +438,7 @@ impl Session {
             #[cfg(feature = "raw-checkpoint")]
             ModelSource::NativeCheckpoint(assets, manifest) => {
                 if !matches!(options.device, Device::Cpu | Device::Cuda) {
-                    return Err(invalid(
-                        "direct v2Pro checkpoint inference supports CPU or CUDA",
-                    ));
+                    return Err(invalid("direct checkpoint inference supports CPU or CUDA"));
                 }
                 let CheckpointManifest {
                     gpt,
@@ -369,6 +446,7 @@ impl Session {
                     reference_audio,
                     reference_text,
                     native_precision,
+                    reference_profiles,
                     ..
                 } = *manifest;
                 let precision = native_precision.unwrap_or_default();
@@ -383,17 +461,41 @@ impl Session {
                     streaming: true,
                 };
                 Engine::Native(Box::new(
-                    NativeTts::load_checkpoint(&config, &gpt, &sovits, precision, cancelled)
-                        .map_err(native_error)?,
+                    NativeTts::load_checkpoint(
+                        &config,
+                        &gpt,
+                        &sovits,
+                        info.family,
+                        precision,
+                        &reference_profiles,
+                        cancelled,
+                    )
+                    .map_err(native_error)?,
                 ))
             }
             ModelSource::Checkpoint(manifest) => {
-                let session = checkpoint::Session::load(*manifest, options, cancelled)?;
-                info.sample_rate = Some(session.sample_rate());
-                info.languages = session.languages().to_vec();
-                Engine::Checkpoint(Box::new(session))
+                Engine::Python(Box::new(checkpoint::load(*manifest, options, cancelled)?))
+            }
+            ModelSource::Irodori(manifest) => {
+                Engine::Python(Box::new(manifest.load(options, cancelled)?))
+            }
+            ModelSource::Drama3(manifest) => {
+                Engine::Drama3(Box::new(manifest.load(options, cancelled)?))
             }
         };
+        if std::env::var("ALICE_NATIVE_TTS_MULTILINGUAL_FRONTEND").as_deref() == Ok("1") {
+            if let Some(frontend) = engine.frontend() {
+                frontend.set_phonemizer(phonemizer::Phonemizer::load(options, cancelled)?);
+                info.languages = phonemizer::LANGUAGES
+                    .iter()
+                    .map(|language| language.to_string())
+                    .collect();
+            }
+        }
+        if let Engine::Python(session) = &engine {
+            info.sample_rate = Some(session.sample_rate());
+            info.languages = session.languages().to_vec();
+        }
         Ok(Self { engine, info })
     }
 
@@ -407,9 +509,36 @@ impl Session {
         text: &str,
         language: Option<&str>,
         cancelled: &impl Fn() -> bool,
+        emit: impl FnMut(&[i16]) -> SessionResult<()>,
+    ) -> SessionResult<u64> {
+        self.synthesize_with_expression(text, language, None, cancelled, emit)
+    }
+
+    /// List additional reference profiles preloaded by this model.
+    pub fn expressions(&self) -> Vec<String> {
+        match &self.engine {
+            Engine::Native(native) => native.reference_profiles(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Use a preloaded reference profile for this utterance.
+    pub fn synthesize_with_expression(
+        &mut self,
+        text: &str,
+        language: Option<&str>,
+        expression: Option<&str>,
+        cancelled: &impl Fn() -> bool,
         mut emit: impl FnMut(&[i16]) -> SessionResult<()>,
     ) -> SessionResult<u64> {
         check(cancelled)?;
+        if let Engine::Native(native) = &mut self.engine {
+            native
+                .select_reference(expression.unwrap_or("default"))
+                .map_err(native_error)?;
+        } else if expression.is_some_and(|id| id != "default") {
+            return Err(invalid("this model has no reference profiles"));
+        }
         if text.trim().is_empty() {
             return Err(invalid("synthesis text is empty"));
         }
@@ -425,7 +554,13 @@ impl Session {
                 )));
             }
         }
-        if let Engine::Checkpoint(session) = &mut self.engine {
+        if let Some(frontend) = self.engine.frontend() {
+            frontend.set_language(language);
+        }
+        if let Engine::Python(session) = &mut self.engine {
+            return session.synthesize(text, language, cancelled, emit);
+        }
+        if let Engine::Drama3(session) = &mut self.engine {
             return session.synthesize(text, language, cancelled, emit);
         }
         let mut samples = 0;
@@ -457,7 +592,7 @@ impl Session {
                 .map(|_| ()),
             Engine::Native(native) => native.synthesize(text, &stop).map(|audio| forward(&audio)),
             Engine::Diffusion(session) => session.synthesize(text, &stop, forward),
-            Engine::Checkpoint(_) => unreachable!("checkpoint synthesis returns above"),
+            Engine::Python(_) | Engine::Drama3(_) => unreachable!("PCM synthesis returns above"),
         };
         if let Some(error) = error {
             return Err(error);
@@ -475,5 +610,42 @@ fn native_error(error: Error) -> SessionError {
     match error {
         Error::Cancelled => SessionError::Cancelled,
         error => error.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn inspect_irodori_manifest_reports_the_selected_inference_runtime() {
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fixture.path();
+        fs::create_dir_all(dir.join("runtime/irodori_tts")).unwrap();
+        fs::write(dir.join("runtime/irodori_tts/inference_runtime.py"), []).unwrap();
+        fs::write(dir.join("model.safetensors"), []).unwrap();
+        let path = dir.join("irodori.json");
+        let mut manifest = json!({
+            "schema_version": 1,
+            "family": "irodori",
+            "runtime_root": "runtime",
+            "checkpoint": "model.safetensors",
+        });
+        fs::write(&path, manifest.to_string()).unwrap();
+        let model = Model::open(&path).unwrap();
+        assert_eq!(model.info().runtime, Runtime::IrodoriTts);
+        assert_eq!(model.info().family, ModelFamily::Irodori);
+        assert_eq!(model.info().streaming, Streaming::Utterance);
+        assert_eq!(model.info().languages, ["ja", "auto"]);
+
+        manifest["denoiser_plan"] = json!("denoiser.plan");
+        fs::write(&path, manifest.to_string()).unwrap();
+        fs::write(dir.join("denoiser.plan"), []).unwrap();
+        assert!(Model::open(&path).is_err());
+        fs::write(dir.join("denoiser.json"), []).unwrap();
+        let model = Model::open(&path).unwrap();
+        assert_eq!(model.info().runtime, Runtime::IrodoriTensorRt);
+        assert_eq!(model.info().streaming, Streaming::Utterance);
     }
 }

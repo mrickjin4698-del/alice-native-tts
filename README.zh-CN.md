@@ -12,6 +12,8 @@ Alice Native TTS 用 Rust 运行 GPT-SoVITS。`alice-tts` 可以写 WAV、通过
 应用交付音频，也可以常驻服务并复用已加载的模型。原生 v2Pro 路径用共享前端
 资源直接读取原始 `.ckpt` 和 `.pth`。
 
+> 实验运行时新增 v2ProPlus 原始权重直读、模型与声音管理、HTTP 流式输出和增量语音会话。查看 [运行时 API 与 Python SDK](docs/runtime-api.md) 和 [AnifLive-TTS 对照](docs/aniflive-runtime-parity.md)。
+
 ## 快速开始
 
 用稳定版 Rust 从当前源码安装 CLI。准备 `voice.json` 指向原始 v2Pro 权重，
@@ -46,7 +48,7 @@ Windows 实测使用 ONNX Runtime 1.30.0、CUDA 13 和 cuDNN 9。
 | --- | --- |
 | `alice-tts synthesize MODEL` | 文件，或 stdout 上的 WAV / PCM 音频。`--text-file -` 从 stdin 读 UTF-8，收到 EOF 后合成。 |
 | `alice-tts worker MODEL` | 常驻 JSONL 子进程，支持 `ready`、PCM 分块、完成和取消。[JSONL 协议](docs/standalone.md#jsonl-协议) |
-| `alice-tts serve MODEL` | 一个已加载的模型提供 HTTP WAV 和 WebSocket PCM。[HTTP 与 WebSocket](docs/standalone.md#http-与-websocket) |
+| `alice-tts serve MODEL` | HTTP WAV 与 PCM、增量 WebSocket、模型与声音目录。[运行时 API](docs/runtime-api.md) |
 | `alice_native_tts::session` | 在 Rust 进程里使用 `Model` 和 `Session`，通过回调接收 PCM16。[Session API](src/session.rs) |
 
 在 PowerShell 7.4 及以上版本，可将 WAV 直接送给 FFmpeg。
@@ -121,10 +123,11 @@ Nsight trace 中，VITS 区间总耗时从 5.24 秒降到 1.65 秒，设备同�
 
 | 模型输入 | 运行方式 | 音频输出 |
 | --- | --- | --- |
-| v2Pro 原始 `.ckpt` 和 `.pth` | Rust，启用 `raw-checkpoint` 并提供共享前端 | 32 kHz，按 token 分块 |
+| v2Pro、v2ProPlus 原始 `.ckpt` 和 `.pth` | Rust，启用 `raw-checkpoint` 并提供共享前端 | 32 kHz，按 token 分块 |
 | v2Pro ABI-1 模型包 | Rust + ONNX Runtime | 32 kHz，有配套流式图时按 token 分块 |
 | v3、v4、V5 Turbo、V5 Dev ABI-2 模型包 | Rust 调度 GPT、扩散和声码器 | 按文本片段交付，v3 为 24 kHz，其余为 48 kHz |
 | v1、v2、v2Pro、v2ProPlus、v3、v4、V5 Turbo、V5 Dev checkpoint | 本机 GPT-SoVITS Python 适配器 | 流式方式和采样率由模型家族决定 |
+| Irodori-TTS、Drama3 Q2 | Irodori 运行时或 audio.cpp | [独立部署说明](docs/standalone.md) |
 
 `alice-tts pack` 从已导出的 ONNX 图组装 ABI-1 包，可读取 CMUdict、g2p_en
 或已有的前端 JSON。`pack.json` 声明模型包与参考文件。使用者单独提供权重、
@@ -154,7 +157,7 @@ cargo run --locked --release --features "r0-profiling r2-trt-native-cuda-vits" -
 
 ### 前端与适用范围
 
-原生前端支持中文和英文。中文发音使用批量 G2PW，英文 G2P 使用 GRU。
+原生前端支持普通话和英语。普通话发音使用批量 G2PW，英文 G2P 使用 GRU。选用本地 GPT-SoVITS 分词可增加粤语、日语、韩语，模型仍由原生运行时推理。[配置方式](docs/runtime-api.md#cantonese-japanese-and-korean)
 文本规范化覆盖常用的数字、日期、时间、金额、百分比和温度格式。中文轻声、
 儿化以及依赖词性的英文同形异音词仍处于有限覆盖范围。
 
