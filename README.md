@@ -2,185 +2,241 @@
 
 # Alice Native TTS
 
-**Local GPT-SoVITS inference for the command line and your applications.**
+**Local speech synthesis for the command line and your applications.**
 
-[Quick start](#quick-start) · [Integration](#integration) · [Benchmarks](#benchmarks) · [简体中文](README.zh-CN.md)
+[Download](https://github.com/mrickjin4698-del/alice-native-tts/releases/tag/v0.1.0) · [Quick start](#quick-start) · [Integration](#integration) · [Benchmarks](#benchmarks) · [Project comparison](#project-comparison) · [简体中文](README.zh-CN.md)
 
 </div>
 
-Alice Native TTS runs GPT-SoVITS in Rust. Use `alice-tts` to write a WAV, pipe audio
-into an application, or keep a model loaded for repeated requests. The native
-v2Pro path reads original `.ckpt` and `.pth` files with shared frontend assets.
+Alice Native TTS is a Rust speech inference runtime and a standalone `alice-tts` tool. Generate WAV files, pipe PCM to FFmpeg, or load a voice once and stream speech to a desktop app, agent, or game.
 
-> The experimental runtime adds original v2ProPlus checkpoint inference, online WAV references, expression intensity and incremental speech sessions. It serves Alice and GPT-SoVITS-style HTTP requests. [Runtime API and Python client](docs/runtime-api.md) · [AnifLive-TTS comparison](docs/aniflive-runtime-parity.md)
+The native v2Pro and v2ProPlus paths read original GPT-SoVITS `.ckpt` and `.pth` files with shared frontend assets. FP32 is the default, and CUDA FP16 is opt-in. On Windows x64, v2ProPlus can run all inference stages on TensorRT. v3, v4, V5 Turbo, and V5 Dev use prepared ABI-2 packs. [Model setup](docs/standalone.md) · [v2ProPlus TensorRT](docs/native-v2proplus-tensorrt.md)
+
+Applications can use HTTP, incremental WebSocket, a persistent JSONL subprocess, or Rust PCM callbacks. Tagged reference selection, reference feature caching, and per-utterance delivery controls are available for supported voices. [Runtime API](docs/runtime-api.md) · [Speech direction](docs/speech-runtime-r1-r2.md#r2-表达控制) · [Reference library](docs/reference-intelligence.md)
 
 ## Quick start
 
-Install the CLI from this checkout with a stable Rust toolchain. Supply a v2Pro
-checkpoint manifest as `voice.json`, or use a compatible directory containing `pack.json`.
-[Checkpoint manifest](docs/standalone.md#v2pro-原始权重直读)
+### Install
+
+**Windows x64** · [CPU ZIP](https://github.com/mrickjin4698-del/alice-native-tts/releases/download/v0.1.0/alice-tts-v0.1.0-windows-x64-cpu.zip) · [CUDA 13 ZIP](https://github.com/mrickjin4698-del/alice-native-tts/releases/download/v0.1.0/alice-tts-v0.1.0-windows-x64-cuda13.zip) · [SHA256SUMS.txt](https://github.com/mrickjin4698-del/alice-native-tts/releases/download/v0.1.0/SHA256SUMS.txt)
+
+The v0.1.0 archives provide the v2Pro checkpoint path, CLI pipes, JSONL and the server from that release. Extract your archive and set `$Alice = './alice-tts.exe'` in PowerShell. Install the x64 VC++ runtime and, for the CUDA archive, CUDA 13 and cuDNN 9 runtime libraries. Build `main` for the current v2ProPlus loader, reference library, and expression controls. [Release notes](https://github.com/mrickjin4698-del/alice-native-tts/releases/tag/v0.1.0) · [Windows prerequisites](docs/standalone.md)
+
+For a source build, install stable Rust and the Windows MSVC build tools.
 
 ```powershell
-cargo install --locked --path . --bin alice-tts --features raw-checkpoint,server,pack-tools
-alice-tts inspect ./voice.json
-alice-tts synthesize ./voice.json --text "你好，我是 Alice。" --output ./speech.wav
+git clone https://github.com/mrickjin4698-del/alice-native-tts.git
+cd alice-native-tts
+cargo build --locked --release --bin alice-tts --features raw-checkpoint,server,pack-tools
+$Alice = './target/release/alice-tts.exe'
 ```
 
-CPU and FP32 are the defaults for direct v2Pro inference. A CUDA build accepts
-`--device cuda` and supports optional FP16 through `"native_precision": "fp16"`
-in the manifest.
+### Synthesize a WAV
+
+Create `voice.json` and replace the paths and transcript with your own model files and a 3–10 second reference WAV. Paths are relative to the manifest. Provide compatible shared frontend assets in `native_assets`. An existing ABI-1 v2Pro pack can supply those assets. [Checkpoint fields and required assets](docs/standalone.md#v2pro-和-v2proplus-原始权重直读)
+
+```json
+{
+  "schema_version": 1,
+  "family": "v2Pro",
+  "gpt": "./weights/s1v3.ckpt",
+  "sovits": "./weights/s2Gv2Pro.pth",
+  "native_assets": "./shared-v2pro-assets",
+  "reference_audio": "./reference.wav",
+  "reference_text": "Hello, this is the voice I want to use for local speech synthesis.",
+  "reference_language": "en"
+}
+```
+
+```powershell
+& $Alice inspect ./voice.json
+& $Alice synthesize ./voice.json --text 'Hello from Alice.' --output ./speech.wav
+```
+
+For v2ProPlus on `main`, set `family` to `v2ProPlus` and point `sovits` to the matching v2ProPlus weights. A compatible directory containing `pack.json` can also be passed as the model argument. [ABI-1 packing](docs/standalone.md#原生-abi-1-打包) · [ABI-2 export](docs/native-diffusion.md)
 
 <details>
-<summary>Build for CUDA on Windows x64</summary>
+<summary>CUDA build on Windows x64</summary>
+
+For the CUDA source build, set `ORT_DYLIB_PATH` to a CUDA-enabled ONNX Runtime DLL and add the matching CUDA and cuDNN DLL directories to `PATH`. For the CUDA release archive, use the supplied ONNX Runtime DLL and choose `--device cuda`. Set `"native_precision": "fp16"` in the manifest to opt into mixed-precision inference. [CUDA setup](docs/standalone.md#cuda-直读)
 
 ```powershell
-cargo build --locked --release --features raw-checkpoint,r1-cuda-ep,server,pack-tools --bin alice-tts
-./target/release/alice-tts.exe synthesize ./voice.json --device cuda --text "你好，我是 Alice。" --output ./speech-cuda.wav
+cargo build --locked --release --bin alice-tts --features raw-checkpoint,r1-cuda-ep,server,pack-tools
+& $Alice synthesize ./voice.json --device cuda --text 'Hello from Alice.' --output ./speech-cuda.wav
 ```
 
-Use a CUDA-enabled ONNX Runtime DLL and the matching CUDA and cuDNN libraries.
-The Windows build was tested with ONNX Runtime 1.30.0, CUDA 13 and cuDNN 9.
-[CUDA setup](docs/standalone.md#cuda-直读)
-
 </details>
+
+### Native TensorRT 11 GPT (Windows x64)
+
+Configure `ALICE_TRT_HOME`, `ALICE_CUDA_HOME`, `ALICE_CUDA_NVCC_HOME`, `ORT_DYLIB_PATH` and the runtime DLL paths before building. With a v2ProPlus checkpoint manifest, `tensor_rt_native` binds tensors from the original checkpoints and builds engines in memory. For V5, follow the guide for the prepared ABI-2 package and engine files. [SDK and DLL setup](docs/native-v2proplus-tensorrt.md#构建和启动) · [ABI-2 TensorRT engines](docs/performance-native-diffusion-tensorrt.md)
+
+```powershell
+cargo build --locked --release --bin alice-tts --features raw-checkpoint,server,r2-trt-native-cuda-vits
+& $Alice serve ./voice-v2proplus.json --device tensor_rt_native
+```
 
 ## Integration
 
-| Entry point | What the application receives |
+| Entry point | Use |
 | --- | --- |
-| `alice-tts synthesize MODEL` | A file or binary WAV or PCM over stdout. `--text-file -` reads UTF-8 from stdin up to EOF. |
-| `alice-tts worker MODEL` | A persistent JSONL subprocess with `ready`, PCM chunks, completion and cancellation. [JSONL protocol](docs/standalone.md#jsonl-协议) |
-| `alice-tts serve MODEL` | HTTP WAV and PCM, incremental WebSocket and a model catalog. [Runtime API](docs/runtime-api.md) |
-| `alice_native_tts::session` | `Model` and `Session` in your Rust process, with PCM16 callbacks. [Session API](src/session.rs) |
+| `alice-tts synthesize MODEL` | Write a WAV or pipe binary WAV or PCM. `--text-file -` reads UTF-8 through EOF. |
+| `alice-tts worker MODEL` | Keep the model loaded in a JSONL subprocess. Read PCM events and cancel by request ID. |
+| `alice-tts serve MODEL` | Serve WAV, streaming PCM, incremental text over WebSocket, and model or voice discovery. |
+| `alice_native_tts::session` | Load a Rust `Session` and receive mono PCM16 in a callback. |
 
-Pipe WAV into FFmpeg in PowerShell 7.4 or later.
+### Pipe PCM to FFmpeg
+
+PowerShell 7.4 and later preserve binary data in native pipelines. The example uses the 32 kHz output of v2Pro or v2ProPlus. Use the model's reported sample rate when switching models. Diagnostics go to stderr when stdout carries audio. [Pipe examples](docs/standalone.md#命令行管道)
 
 ```powershell
-alice-tts synthesize ./voice.json --text-file ./input.txt --output - |
-  ffmpeg -i pipe:0 ./speech.flac
+& $Alice synthesize ./voice.json --text-file ./input.txt --output - --format s16le |
+  ffmpeg -f s16le -ar 32000 -ac 1 -i pipe:0 ./speech.flac
 ```
 
-Use `--format s16le` with `--output -` to receive mono PCM16 as it is synthesized.
-Pipeline stdout contains audio bytes, diagnostics go to stderr, and the exit code
-reports whether synthesis completed. WAV output includes the sample rate and
-arrives with a finalized header after synthesis. [CLI pipe examples](docs/standalone.md#命令行管道)
+### Serve speech over HTTP
+
+The HTTP, incremental WebSocket, and `delivery` examples below use the build from `main`. The v0.1.0 server accepts `POST /v1/tts` with `{"text":"Hello from Alice."}`.
+
+Start the service in one terminal. Its loopback web UI can play audio and download WAV. [Open the local UI](http://127.0.0.1:8090/)
+
+```powershell
+& $Alice serve ./voice.json --bind 127.0.0.1:8090
+```
+
+In another terminal, request a WAV.
+
+```powershell
+'{"input":"Hello from Alice.","response_format":"wav"}' | Set-Content -Encoding ascii ./request.json
+curl.exe -sS --fail -H 'Content-Type: application/json' --data-binary '@request.json' http://127.0.0.1:8090/v1/audio/speech --output ./http.wav
+```
+
+Set `"stream":true` for mono signed 16-bit little-endian PCM. Read `X-Sample-Rate` for playback. `GET /health` reports the active voice and `/tts` accepts GPT-SoVITS-style requests. [Endpoints and formats](docs/runtime-api.md#http-speech)
+
+<details>
+<summary>JSONL, incremental WebSocket, and Python client</summary>
+
+Run `& $Alice worker ./voice.json` and send one JSON object per line to stdin. The first `ready` event reports the sample rate and supported `delivery` controls. A synthesis emits base64 PCM in `audio` events and finishes with a terminal event. [JSONL contract](docs/standalone.md#jsonl-协议)
+
+```jsonl
+{"op":"synthesize","request_id":"hello","text":"Hello from Alice.","language":"en"}
+```
+
+Connect to `ws://127.0.0.1:8090/v1/audio/sessions/ws` for incremental text. Send these JSON messages in order and receive binary PCM as clauses become ready. [WebSocket contract](docs/runtime-api.md#incremental-text-over-websocket)
+
+```jsonl
+{"op":"start","request_id":"conversation-1"}
+{"op":"append","text":"Hello from Alice."}
+{"op":"finish"}
+```
+
+The Python client can call the same server.
+
+```powershell
+python -m pip install ./clients/python
+```
+
+```python
+from pathlib import Path
+from alice_tts import Client
+
+with Client("http://127.0.0.1:8090") as client:
+    Path("client.wav").write_bytes(client.synthesize("Hello from Alice."))
+```
+
+</details>
 
 ## Benchmarks
 
-All three runs used one RTX 5070 Ti with driver 610.88, the same v2Pro checkpoints
-and reference audio, and the same four Mandarin inputs. Each backend ran two passes
-with one warmup per process and four timed requests per pass. Rust used ONNX Runtime
-1.30.0 with CUDA 13, and Python used GPT-SoVITS with PyTorch 2.7.0 and CUDA 12.8.
+### Current warmed JSONL baseline
 
-Times are medians in milliseconds from JSONL request submission to the first PCM
-event or `done`. Model loading and warmup happen before timing. Overall medians
-pool all eight requests per backend. For RTF, divide each request’s synthesis
-time by its audio duration, then take the median.
+Windows 11, Core Ultra 9 285K, RTX 5070 Ti 16 GB, ORT 1.30.0 with CUDA 13, and TensorRT 11.2.1. After warmup, each configuration processed the same short Mandarin request 30 times with seed 1234. Within a V5 model, the full and prefix modes used the same pack and reference. Latencies start at request submission. Audible onset and cumulative playback gaps use a 20 ms prebuffer. RTF is wall time divided by output audio duration. [R1 protocol, cold starts, cancellation, and quality metrics](docs/speech-runtime-r1-r2.md#r1-质量基线)
 
-### Latest run
-
-| Backend | First PCM | Short total | Medium total | Overall total | RTF |
+| Model and runtime | First PCM P50 / P95 (ms) | Audible P50 (ms) | Total P50 / P95 (ms) | RTF P50 | Playback gap P95 (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Rust CUDA FP16 (before) | 749 | 1,598 | 3,308 | 2,432 | 0.534 |
-| Rust CUDA FP16 (optimized) | **390** | **733** | 2,017 | 1,318 | **0.277** |
-| Rust CUDA FP32 | 413 | 747 | **1,843** | **1,287** | 0.278 |
-| Python CUDA FP16 | 616 | 916 | 1,926 | 1,461 | 0.303 |
+| v2Pro · ORT CUDA FP32 | 275.1 / 357.3 | 315.1 | 1,084.4 / 1,250.6 | 0.277 | 0.0 |
+| v2ProPlus · ORT CUDA FP32 | 255.1 / 341.0 | 295.1 | 1,037.1 / 1,170.1 | 0.266 | 0.0 |
+| v2ProPlus · TensorRT FP32 | 101.7 / 136.5 | 141.7 | 435.4 / 509.6 | 0.112 | 0.0 |
+| V5 Turbo · ORT CUDA, full | 876.5 / 1,179.8 | 1,096.5 | 1,830.2 / 2,481.8 | 0.526 | 0.0 |
+| V5 Turbo · ORT CUDA, prefix | 683.5 / 714.8 | 723.5 | 1,444.2 / 1,485.6 | 0.438 | 65.3 |
+| V5 Dev · ORT CUDA, full | 1,903.8 / 4,477.7 | 2,123.8 | 3,840.3 / 8,047.4 | 1.104 | 2,430.2 |
+| V5 Dev · ORT CUDA, prefix | 1,916.5 / 3,757.3 | 1,946.5 | 4,896.2 / 6,970.0 | 1.484 | 2,197.0 |
+| V5 Turbo · TensorRT, full | 268.2 / 398.5 | 488.2 | 606.4 / 749.4 | 0.174 | 0.0 |
+| V5 Turbo · TensorRT, prefix | 155.5 / 212.0 | 195.5 | 613.8 / 748.1 | 0.186 | 0.0 |
+| V5 Dev · TensorRT, full | 294.6 / 310.6 | 514.6 | 609.6 / 632.6 | 0.175 | 0.0 |
+| V5 Dev · TensorRT, prefix | 284.4 / 315.8 | 314.4 | 821.5 / 869.2 | 0.249 | 0.0 |
 
-In the same run, the FP16 VITS change reduced first PCM latency by **48.0%** and overall completion time by **45.8%**. The streaming vocoder uses cuDNN `DEFAULT`
-for this path. In separate Nsight captures of the four inputs, the VITS range
-total fell from 5.24 s to 1.65 s and device synchronization calls fell from
-1,680 to zero. GPU kernel time increased from 230 ms to 865 ms.
+V5 Turbo's ORT CUDA prefix reduced first PCM P50 from 876.5 to 683.5 ms and recorded a 65.3 ms playback gap P95. Both TensorRT prefix cases had a 0 ms gap P95 on this short input. The long-text corpus still exposed playback gaps. Listener ratings remain unverified. [V5 continuity and listening-test scope](docs/speech-runtime-r1-r2.md#转写音色和连续性)
 
-Across the optimized and earlier FP16 outputs, duration changed by at most 7.84 ms
-and the lowest waveform correlation in aligned voiced windows was 0.9986.
-The two medium inputs were about 728 ms and 188 ms longer in optimized FP16
-than in Rust FP32.
+The full-stage v2ProPlus TensorRT path builds engines at startup. With parallel building enabled, a single five-reference FP32 comparison measured 102.00 s to readiness with an empty reference cache and 70.05 s when all reference features were cached. [Reference cache measurements](docs/reference-intelligence.md#缓存与接口验证)
 
-### Earlier runs
+### Same-input HTTP comparison with GPT-SoVITS
 
-These are independent measurements. The old FP16 binary was also rerun in the
-latest comparison above.
+This separate run used the same original v2ProPlus checkpoints, reference WAV, Mandarin text, and seed on one RTX 5070 Ti. Each row uses 30 warmed requests over a reused HTTP/1.1 connection. The Python backend retains its sampler and acoustic settings. [Reproduction and output comparisons](docs/native-v2proplus-tensorrt.md#windows-实测)
 
-| Run | Backend | First PCM | Short total | Medium total | Overall total | RTF |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| First direct CUDA run | Rust CUDA FP32 | 399 | 715 | 1,810 | 1,175 | 0.270 |
-| First direct CUDA run | Python CUDA FP16 | 602 | 863 | 1,906 | 1,400 | 0.302 |
-| First FP16 run | Rust CUDA FP32 | 342 | 666 | 1,685 | 1,125 | 0.253 |
-| First FP16 run | Rust CUDA FP16 | 607 | 1,356 | 3,012 | 2,128 | 0.471 |
-| First FP16 run | Python CUDA FP16 | 446 | 716 | 1,357 | 1,074 | 0.236 |
+| v2ProPlus backend | First PCM P50 / P95 (ms) | Audible P50 / P95 (ms) | Total P50 / P95 (ms) |
+| --- | ---: | ---: | ---: |
+| Alice · full-stage TensorRT FP32 | 84.92 / 97.25 | 105.08 / 117.40 | 354.33 / 367.13 |
+| Alice · full-stage TensorRT FP16 | 73.71 / 91.78 | 93.87 / 111.93 | 265.82 / 311.08 |
+| Alice · ORT CUDA FP32 | 222.79 / 305.36 | 242.95 / 325.52 | 910.72 / 1,163.61 |
+| Alice · ORT CUDA FP16 | 226.97 / 344.10 | 247.13 / 364.25 | 968.46 / 1,241.62 |
+| GPT-SoVITS · Python CUDA | 297.87 / 347.57 | 428.12 / 477.82 | 914.52 / 1,023.14 |
 
 <details>
-<summary>Benchmark inputs</summary>
+<summary>Earlier v2Pro CUDA and FP16 VITS measurements</summary>
 
-- 你好，今天的天气不错。
-- 这杯茶已经凉了。
-- 我把昨天整理的资料放在桌面上了，等你有空时，我们一起看一遍。
-- 公交车还有十分钟就到。我们可以沿着这条路先走一段，到站牌旁边等。
+Each row reports medians across eight JSONL requests with the same four Mandarin texts. The VITS experiment reran the old and optimized FP16 binaries in the same campaign. [Archived inputs and CUDA trace results](https://github.com/mrickjin4698-del/alice-native-tts/blob/6d6f60ef69456a0b3094af8431198a174e051cbf/README.md#benchmarks)
+
+| Run | Backend | First PCM (ms) | Short total (ms) | Medium total (ms) | Overall total (ms) | RTF |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Initial CUDA run | Rust CUDA FP32 | 399 | 715 | 1,810 | 1,175 | 0.270 |
+| Initial CUDA run | Python CUDA FP16 | 602 | 863 | 1,906 | 1,400 | 0.302 |
+| Initial FP16 run | Rust CUDA FP32 | 342 | 666 | 1,685 | 1,125 | 0.253 |
+| Initial FP16 run | Rust CUDA FP16 | 607 | 1,356 | 3,012 | 2,128 | 0.471 |
+| Initial FP16 run | Python CUDA FP16 | 446 | 716 | 1,357 | 1,074 | 0.236 |
+| VITS comparison | Rust CUDA FP16 (before) | 749 | 1,598 | 3,308 | 2,432 | 0.534 |
+| VITS comparison | Rust CUDA FP16 (optimized) | 390 | 733 | 2,017 | 1,318 | 0.277 |
+| VITS comparison | Rust CUDA FP32 | 413 | 747 | 1,843 | 1,287 | 0.278 |
+| VITS comparison | Python CUDA FP16 | 616 | 916 | 1,926 | 1,461 | 0.303 |
 
 </details>
 
-Other measured paths include [ABI-1 CPU and DirectML](docs/performance.md),
-[CUDA GPT](docs/performance-r1.1.md), [CUDA VITS](docs/performance-r1.2.md),
-[native TensorRT GPT](docs/performance-r2.1.md),
-[ABI-2 diffusion](docs/performance-native-diffusion.md) and
-[diffusion scheduling](docs/performance-native-diffusion-scheduling.md).
+For a local HTTP run against an active server, use the same manifest, text, backend, and warmup settings across comparisons.
+
+```powershell
+python tools/benchmark-runtime-http.py --url http://127.0.0.1:8090 --text "我知道了，接下来交给我。" --runs 30 --output ./http-benchmark.json
+```
+
+## Project comparison
+
+| Project | Scope |
+| --- | --- |
+| Alice Native TTS | Rust checkpoint inference and a standalone integration surface with CLI pipes, JSONL, HTTP, and incremental WebSocket. |
+| GPT-SoVITS | Upstream model training, checkpoint preparation, voice cloning, and Python inference. [Project and API](https://github.com/RVC-Boss/GPT-SoVITS) |
+| AnifLive-TTS | Speech service for v2ProPlus and V5 Turbo with GPU acceleration and a WebUI and Studio. [v1.5.0 release](https://github.com/Hiruynk/AnifLive-TTS/releases/tag/v1.5.0) |
+| audio.cpp | A C++/ggml runtime for multiple audio tasks. Alice integrates it as the Drama 3 Q2 backend. [audio.cpp](https://github.com/0xShug0/audio.cpp) · [Alice adapter](docs/performance-drama3-q2.md) |
+
+AnifLive-TTS v1.5.0 reports the following keep-alive HTTP PCM results on RTX 5070 Ti, with 1,000 measured requests per row. Its text, reference, and session workload differ from Alice's JSONL baseline. Use the matched-input HTTP table above for the local Rust and Python comparison. [Published AnifLive-TTS benchmark](https://github.com/Hiruynk/AnifLive-TTS/blob/v1.5.0/docs/BENCHMARKS.md#v15-http-measurements)
+
+| AnifLive-TTS backend | First PCM P50 / P95 (ms) | Audible P50 / P95 (ms) | Total P50 / P95 (ms) | RTF P50 |
+| --- | ---: | ---: | ---: | ---: |
+| v2ProPlus · TensorRT 11 FP16 | 65.70 / 89.37 | 75.70 / 99.37 | 189.27 / 238.13 | 0.09483 |
+| V5 Turbo · TensorRT 11 / Triton FP16 | 66.89 / 70.29 | 80.93 / 84.33 | 75.98 / 79.93 | 0.04728 |
 
 ## Models and runtimes
 
-| Model input | Runtime | Audio delivery |
+| Input | Execution | Delivery |
 | --- | --- | --- |
-| Original v2Pro and v2ProPlus `.ckpt` and `.pth` | Rust with `raw-checkpoint` and the shared v2Pro frontend | 32 kHz, token chunks |
-| v2Pro ABI-1 pack | Rust and ONNX Runtime | 32 kHz, token chunks with the matching streaming graph |
-| v3, v4, V5 Turbo and V5 Dev ABI-2 packs | Rust schedules GPT, diffusion and vocoding | Text fragments at 24 kHz for v3 and 48 kHz for the others |
-| v1, v2, v2Pro, v2ProPlus, v3, v4, V5 Turbo and V5 Dev checkpoints | Local GPT-SoVITS Python adapter | Streaming mode and sample rate follow the model family |
-| Irodori-TTS and Drama3 Q2 | Irodori runtime or audio.cpp | [Standalone setup](docs/standalone.md) |
+| Original v2Pro / v2ProPlus checkpoints | Rust with shared frontend assets, ORT CPU or CUDA. Full-stage native TensorRT for v2ProPlus. | 32 kHz, semantic-token chunks |
+| ABI-1 v2Pro ONNX pack | Rust and ONNX Runtime, with optional GPU backends for compatible packs. | 32 kHz, token streaming with the matching graph |
+| ABI-2 v3 / v4 / V5 Turbo / V5 Dev packs | Rust schedules GPT, diffusion, and the vocoder. | 24 kHz for v3 and 48 kHz for the others. V5 supports optional prefix streaming. |
+| GPT-SoVITS checkpoints through the Python adapter | A local GPT-SoVITS installation. | Varies by model family |
+| Irodori-TTS v4.1 Small / Drama 3 Q2 | Local Irodori runtime or audio.cpp, respectively. | Japanese utterances for Irodori and streaming 44.1 kHz PCM for Drama 3 |
 
-`alice-tts pack` assembles ABI-1 packs from exported ONNX graphs and accepts
-CMUdict and g2p_en inputs or existing frontend JSON. `pack.json` identifies a
-pack and its reference files. Supply the model weights, frontend assets and
-reference audio separately. ABI-1 token streaming needs its own
-`sovits_stream.onnx` and matching metadata.
-[Pack tools](docs/standalone.md#原生-abi-1-打包) · [Streaming graph exporter](tools/export-native-tts-stream.py) · [ABI-2 guide](docs/native-diffusion.md)
+The native frontend covers Mandarin, English and Cantonese. A local dictionary enables the optional Rust Japanese frontend. Korean uses the local GPT-SoVITS phonemizer with Rust inference. [Language setup](docs/runtime-api.md#cantonese-japanese-and-korean)
 
-DirectML is available on Windows for compatible ONNX packs. The ORT TensorRT EP
-uses `r1-tensorrt-ep`. Native TensorRT 11 GPT on Windows x64 uses `r2-trt-native`,
-with `r2-trt-native-cuda-vits` for the optional CUDA vocoder.
-[Native TensorRT setup](docs/performance-r2.1.md) · [Original v2ProPlus checkpoint with full TensorRT](docs/native-v2proplus-tensorrt.md) · [CUDA vocoder](docs/performance-r2.2.md) · [CUDA text frontend](docs/performance-r2.3.md)
-
-<details>
-<summary>Native TensorRT GPT with a host active-length input</summary>
-
-Generate the step graph from an ABI-1 pack and select it before loading the model.
-
-```powershell
-python tools/prepare-native-active-len.py ./model-pack/gpt_step.onnx ./target/active-len/gpt_step.onnx
-$env:ALICE_NATIVE_TTS_TRT_SHAPE_STEP_ONNX = (Resolve-Path ./target/active-len/gpt_step.onnx).Path
-$env:ALICE_NATIVE_TTS_TRT_CACHE_DIR = Join-Path (Get-Location) 'target/active-len-engines'
-cargo run --locked --release --features "r0-profiling r2-trt-native-cuda-vits" --example r0_profile -- ./model-pack ./target/active-len-profile tensor_rt_native --chunks=24 --warmups=5 --repeats=10 --cuda-vits --cuda-vits-allow-cpu
-```
-
-The packed step graph is used by default. Engine caches are keyed by the graph
-fingerprint.
-
-</details>
-
-### Native frontend and scope
-
-The native frontend handles Mandarin, English and Cantonese. Japanese can
-use the optional Rust frontend with a local dictionary. Korean uses the
-optional GPT-SoVITS phonemizer while Rust runs inference.
-[Language setup](docs/runtime-api.md#cantonese-japanese-and-korean)
-
-Number, date, time, currency, percentage and temperature normalization
-covers supported display forms. Pronunciation coverage is limited for
-neutral tones, erhua and English homographs that depend on part of speech.
-
-ABI-1 uses a 512-token GPT cache, fixed speed 1.0 and zero acoustic noise.
-ABI-2 uses family-specific diffusion settings. Cancellation is cooperative at
-inference boundaries. Hosts own their model sessions and caches. The Project
-Alice desktop adapter manages provider selection, playback and app-level events.
+[Standalone guide](docs/standalone.md) · [Runtime API](docs/runtime-api.md) · [R1 / R2 quality and delivery](docs/speech-runtime-r1-r2.md) · [R3 reference cache](docs/reference-intelligence.md)
 
 ## License
 
-Apache-2.0. Upstream frontend attribution is recorded in `NOTICE.md`, and model
-pack provenance belongs in each pack’s `LICENSES.txt`. [License](LICENSE) · [Third-party notices](NOTICE.md)
+Apache-2.0. Supply model weights, frontend assets and reference audio with their applicable licenses. Record pack provenance in `LICENSES.txt`. [License](LICENSE) · [Third-party notices](NOTICE.md)

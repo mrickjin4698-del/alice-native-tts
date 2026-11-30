@@ -2,171 +2,241 @@
 
 # Alice Native TTS
 
-**在命令行或应用里运行本地 GPT-SoVITS。**
+**供命令行和应用集成的本地语音合成引擎**
 
-[快速开始](#快速开始) · [应用集成](#应用集成) · [性能实测](#性能实测) · [English](README.md)
+[下载](https://github.com/mrickjin4698-del/alice-native-tts/releases/tag/v0.1.0) · [快速开始](#快速开始) · [应用集成](#应用集成) · [性能实测](#性能实测) · [其它项目](#其它项目) · [English](README.md)
 
 </div>
 
-Alice Native TTS 用 Rust 运行 GPT-SoVITS。`alice-tts` 可以写 WAV、通过管道向
-应用交付音频，也可以常驻服务并复用已加载的模型。原生 v2Pro 路径用共享前端
-资源直接读取原始 `.ckpt` 和 `.pth`。
+Alice Native TTS 提供 Rust 语音推理库和独立的 `alice-tts` 命令行工具。它可以生成 WAV、将 PCM 接入 FFmpeg，也可以常驻一个音色，为桌面应用、Agent 或游戏流式合成语音。
 
-> 实验运行时支持 v2ProPlus 原始权重直读、在线 WAV 参考、表达强度和增量语音会话。HTTP 同时提供 Alice 和 GPT-SoVITS 风格接口。[运行时 API 与 Python SDK](docs/runtime-api.md) · [AnifLive-TTS 对照](docs/aniflive-runtime-parity.md)
+原生 v2Pro 和 v2ProPlus 使用共享前端资源，直接读取 GPT-SoVITS 的原始 `.ckpt` 和 `.pth`。默认 FP32，CUDA FP16 可选。Windows x64 上的 v2ProPlus 还支持全阶段 TensorRT。v3、v4、V5 Turbo 和 V5 Dev 使用已准备的 ABI-2 模型包。[模型配置](docs/standalone.md) · [v2ProPlus TensorRT](docs/native-v2proplus-tensorrt.md)
+
+应用可以通过 HTTP、增量 WebSocket、常驻 JSONL 子进程或 Rust PCM 回调接入。支持的音色还可以使用参考标签、参考特征缓存和逐句表达控制。[运行时 API](docs/runtime-api.md) · [逐句表达](docs/speech-runtime-r1-r2.md#r2-表达控制) · [参考库](docs/reference-intelligence.md)
 
 ## 快速开始
 
-用稳定版 Rust 从当前源码安装 CLI。准备 `voice.json` 指向原始 v2Pro 权重，
-或者使用包含 `pack.json` 的兼容模型包目录。[权重清单示例](docs/standalone.md#v2pro-原始权重直读)
+### 安装
+
+**Windows x64** · [CPU ZIP](https://github.com/mrickjin4698-del/alice-native-tts/releases/download/v0.1.0/alice-tts-v0.1.0-windows-x64-cpu.zip) · [CUDA 13 ZIP](https://github.com/mrickjin4698-del/alice-native-tts/releases/download/v0.1.0/alice-tts-v0.1.0-windows-x64-cuda13.zip) · [SHA256SUMS.txt](https://github.com/mrickjin4698-del/alice-native-tts/releases/download/v0.1.0/SHA256SUMS.txt)
+
+v0.1.0 提供当时的 v2Pro 直读、命令行管道、JSONL 和服务功能。解压后在 PowerShell 设置 `$Alice = './alice-tts.exe'`。运行需要 x64 VC++ 运行时，CUDA 版另需 CUDA 13 和 cuDNN 9 运行库。v2ProPlus 原始权重直读、参考库与表达控制使用当前 `main` 的构建。[版本说明](https://github.com/mrickjin4698-del/alice-native-tts/releases/tag/v0.1.0) · [Windows 运行依赖](docs/standalone.md)
+
+从源码构建需要稳定版 Rust 和 Windows MSVC 构建工具。
 
 ```powershell
-cargo install --locked --path . --bin alice-tts --features raw-checkpoint,server,pack-tools
-alice-tts inspect ./voice.json
-alice-tts synthesize ./voice.json --text "你好，我是 Alice。" --output ./speech.wav
+git clone https://github.com/mrickjin4698-del/alice-native-tts.git
+cd alice-native-tts
+cargo build --locked --release --bin alice-tts --features raw-checkpoint,server,pack-tools
+$Alice = './target/release/alice-tts.exe'
 ```
 
-直读 v2Pro 默认使用 CPU 和 FP32。CUDA 构建用 `--device cuda` 选显卡，
-在清单中加入 `"native_precision": "fp16"` 可启用 FP16。
+### 合成 WAV
+
+创建 `voice.json`，将权重路径、3–10 秒的参考 WAV 和实际转录替换为自己的素材。路径相对于清单。`native_assets` 提供匹配的共享前端资源，也可指向已有的 ABI-1 v2Pro 模型包。[清单字段与共享资源](docs/standalone.md#v2pro-和-v2proplus-原始权重直读)
+
+```json
+{
+  "schema_version": 1,
+  "family": "v2Pro",
+  "gpt": "./weights/s1v3.ckpt",
+  "sovits": "./weights/s2Gv2Pro.pth",
+  "native_assets": "./shared-v2pro-assets",
+  "reference_audio": "./reference.wav",
+  "reference_text": "Hello, this is the voice I want to use for local speech synthesis.",
+  "reference_language": "en"
+}
+```
+
+```powershell
+& $Alice inspect ./voice.json
+& $Alice synthesize ./voice.json --text 'Hello from Alice.' --output ./speech.wav
+```
+
+在 `main` 使用 v2ProPlus 时，将 `family` 设置为 `v2ProPlus`，并让 `sovits` 指向相应权重。命令也接受含有 `pack.json` 的兼容模型包目录。[ABI-1 打包](docs/standalone.md#原生-abi-1-打包) · [ABI-2 导出](docs/native-diffusion.md)
 
 <details>
-<summary>构建 Windows x64 CUDA 版</summary>
+<summary>Windows x64 的 CUDA 构建</summary>
+
+CUDA 源码构建需要将 `ORT_DYLIB_PATH` 指向支持 CUDA 的 ONNX Runtime DLL，并将对应的 CUDA、cuDNN DLL 目录加入 `PATH`。CUDA 发布包可以使用随包提供的 ONNX Runtime DLL，运行时指定 `--device cuda`。在清单中设置 `"native_precision": "fp16"` 可启用混合精度。[CUDA 配置](docs/standalone.md#cuda-直读)
 
 ```powershell
-cargo build --locked --release --features raw-checkpoint,r1-cuda-ep,server,pack-tools --bin alice-tts
-./target/release/alice-tts.exe synthesize ./voice.json --device cuda --text "你好，我是 Alice。" --output ./speech-cuda.wav
+cargo build --locked --release --bin alice-tts --features raw-checkpoint,r1-cuda-ep,server,pack-tools
+& $Alice synthesize ./voice.json --device cuda --text 'Hello from Alice.' --output ./speech-cuda.wav
 ```
 
-运行时需要启用 CUDA 的 ONNX Runtime DLL，以及匹配的 CUDA 和 cuDNN 库。
-Windows 实测使用 ONNX Runtime 1.30.0、CUDA 13 和 cuDNN 9。
-[CUDA 运行配置](docs/standalone.md#cuda-直读)
-
 </details>
+
+### Windows x64 原生 TensorRT 11
+
+构建前设置 `ALICE_TRT_HOME`、`ALICE_CUDA_HOME`、`ALICE_CUDA_NVCC_HOME`、`ORT_DYLIB_PATH` 及运行库路径。对 v2ProPlus，`tensor_rt_native` 从原始文件绑定权重，在内存中构建引擎。V5 使用指南中配套的 ABI-2 包和引擎文件。[SDK 与 DLL 配置](docs/native-v2proplus-tensorrt.md#构建和启动) · [ABI-2 TensorRT 引擎](docs/performance-native-diffusion-tensorrt.md)
+
+```powershell
+cargo build --locked --release --bin alice-tts --features raw-checkpoint,server,r2-trt-native-cuda-vits
+& $Alice serve ./voice-v2proplus.json --device tensor_rt_native
+```
 
 ## 应用集成
 
-| 入口 | 应用拿到的数据 |
+| 入口 | 用途 |
 | --- | --- |
-| `alice-tts synthesize MODEL` | 文件，或 stdout 上的 WAV / PCM 音频。`--text-file -` 从 stdin 读 UTF-8，收到 EOF 后合成。 |
-| `alice-tts worker MODEL` | 常驻 JSONL 子进程，支持 `ready`、PCM 分块、完成和取消。[JSONL 协议](docs/standalone.md#jsonl-协议) |
-| `alice-tts serve MODEL` | HTTP WAV 与 PCM、增量 WebSocket、模型与声音目录。[运行时 API](docs/runtime-api.md) |
-| `alice_native_tts::session` | 在 Rust 进程里使用 `Model` 和 `Session`，通过回调接收 PCM16。[Session API](src/session.rs) |
+| `alice-tts synthesize MODEL` | 写入 WAV 或输出二进制 WAV、PCM。`--text-file -` 从 stdin 读入 UTF-8 文本，直到 EOF。 |
+| `alice-tts worker MODEL` | 模型常驻 JSONL 子进程，接收 PCM 事件并按请求 ID 取消。 |
+| `alice-tts serve MODEL` | 提供 WAV、流式 PCM、WebSocket 增量文本，以及模型和音色查询。 |
+| `alice_native_tts::session` | 在 Rust 进程中加载 `Session`，通过回调接收单声道 PCM16。 |
 
-在 PowerShell 7.4 及以上版本，可将 WAV 直接送给 FFmpeg。
+### 将 PCM 送入 FFmpeg
+
+PowerShell 7.4 及以上的原生命令管道保留二进制字节。以下示例使用 v2Pro 或 v2ProPlus 的 32 kHz 输出，换模型时使用它报告的采样率。stdout 输出音频时，日志走 stderr。[管道示例](docs/standalone.md#命令行管道)
 
 ```powershell
-alice-tts synthesize ./voice.json --text-file ./input.txt --output - |
-  ffmpeg -i pipe:0 ./speech.flac
+& $Alice synthesize ./voice.json --text-file ./input.txt --output - --format s16le |
+  ffmpeg -f s16le -ar 32000 -ac 1 -i pipe:0 ./speech.flac
 ```
 
-要边合成边读单声道 PCM16，给 `--output -` 加上 `--format s16le`。管道里的
-stdout 是音频字节，诊断走 stderr，退出码表示合成是否完成。WAV 自带采样率，
-完整头部写好后再交付。[命令行管道用法](docs/standalone.md#命令行管道)
+### 启动 HTTP 服务
+
+下面的 HTTP、增量 WebSocket 和 `delivery` 示例使用 `main` 的构建。v0.1.0 可以通过 `POST /v1/tts` 发送 `{"text":"Hello from Alice."}` 生成 WAV。
+
+在一个终端启动服务。本地网页可试听合成结果并下载 WAV。[打开本地界面](http://127.0.0.1:8090/)
+
+```powershell
+& $Alice serve ./voice.json --bind 127.0.0.1:8090
+```
+
+在另一个终端请求 WAV。
+
+```powershell
+'{"input":"Hello from Alice.","response_format":"wav"}' | Set-Content -Encoding ascii ./request.json
+curl.exe -sS --fail -H 'Content-Type: application/json' --data-binary '@request.json' http://127.0.0.1:8090/v1/audio/speech --output ./http.wav
+```
+
+设置 `"stream":true` 可接收单声道有符号 16 位小端 PCM，播放采样率见 `X-Sample-Rate`。`GET /health` 返回当前音色，`/tts` 接受 GPT-SoVITS 风格的请求。[端点和数据格式](docs/runtime-api.md#http-speech)
+
+<details>
+<summary>JSONL、增量 WebSocket 与 Python 客户端</summary>
+
+启动 `& $Alice worker ./voice.json`，向 stdin 逐行写入 JSON。`ready` 事件报告采样率与可用的 `delivery` 控制。`audio` 事件携带 Base64 PCM，合成结束时收到终态事件。[JSONL 协议](docs/standalone.md#jsonl-协议)
+
+```jsonl
+{"op":"synthesize","request_id":"hello","text":"Hello from Alice.","language":"en"}
+```
+
+增量文本使用 `ws://127.0.0.1:8090/v1/audio/sessions/ws`。依次发送以下 JSON 消息，子句可合成后接收二进制 PCM。[WebSocket 协议](docs/runtime-api.md#incremental-text-over-websocket)
+
+```jsonl
+{"op":"start","request_id":"conversation-1"}
+{"op":"append","text":"Hello from Alice."}
+{"op":"finish"}
+```
+
+Python 客户端可以调用同一个服务。
+
+```powershell
+python -m pip install ./clients/python
+```
+
+```python
+from pathlib import Path
+from alice_tts import Client
+
+with Client("http://127.0.0.1:8090") as client:
+    Path("client.wav").write_bytes(client.synthesize("Hello from Alice."))
+```
+
+</details>
 
 ## 性能实测
 
-三轮测试都在同一张 RTX 5070 Ti（驱动 610.88）上使用相同的 v2Pro 权重、
-参考音频和四条中文文本。每个后端跑两轮，每轮先预热一次，再计时四条。
-Rust 使用 ONNX Runtime 1.30.0 和 CUDA 13，Python 使用 GPT-SoVITS、
-PyTorch 2.7.0 和 CUDA 12.8。
+### 当前 JSONL 热测
 
-从发送 JSONL 请求开始计时，到收到首个 PCM 或 `done` 结束。加载和预热
-在计时前完成。表中耗时是中位数，单位为毫秒。“全部整段”汇总该后端的
-八次请求。RTF 先按每条请求计算合成耗时除以实际音频时长，再取中位数。
+Windows 11、Core Ultra 9 285K、RTX 5070 Ti 16 GB、ONNX Runtime 1.30.0、CUDA 13 和 TensorRT 11.2.1。每组预热后用同一条中文短句测 30 次，种子为 1234。V5 同一模型的整段与首窗使用相同包和参考。延迟从请求发出计时，可听延迟和累计断流按 20 ms 预缓冲估算。RTF 为整段耗时除以生成的音频时长。[R1 测量方法、冷启动、取消与音质指标](docs/speech-runtime-r1-r2.md#r1-质量基线)
 
-### 最新同轮对照
-
-| 后端 | 首包 | 短句整段 | 中等文本整段 | 全部整段 | RTF |
+| 模型与后端 | 首包 P50 / P95（ms） | 可听 P50（ms） | 整段 P50 / P95（ms） | RTF P50 | 断流 P95（ms） |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Rust CUDA FP16（优化前） | 749 | 1,598 | 3,308 | 2,432 | 0.534 |
-| Rust CUDA FP16（优化后） | **390** | **733** | 2,017 | 1,318 | **0.277** |
-| Rust CUDA FP32 | 413 | 747 | **1,843** | **1,287** | 0.278 |
-| Python CUDA FP16 | 616 | 916 | 1,926 | 1,461 | 0.303 |
+| v2Pro · ORT CUDA FP32 | 275.1 / 357.3 | 315.1 | 1,084.4 / 1,250.6 | 0.277 | 0.0 |
+| v2ProPlus · ORT CUDA FP32 | 255.1 / 341.0 | 295.1 | 1,037.1 / 1,170.1 | 0.266 | 0.0 |
+| v2ProPlus · TensorRT FP32 | 101.7 / 136.5 | 141.7 | 435.4 / 509.6 | 0.112 | 0.0 |
+| V5 Turbo · ORT CUDA 整段 | 876.5 / 1,179.8 | 1,096.5 | 1,830.2 / 2,481.8 | 0.526 | 0.0 |
+| V5 Turbo · ORT CUDA 首窗 | 683.5 / 714.8 | 723.5 | 1,444.2 / 1,485.6 | 0.438 | 65.3 |
+| V5 Dev · ORT CUDA 整段 | 1,903.8 / 4,477.7 | 2,123.8 | 3,840.3 / 8,047.4 | 1.104 | 2,430.2 |
+| V5 Dev · ORT CUDA 首窗 | 1,916.5 / 3,757.3 | 1,946.5 | 4,896.2 / 6,970.0 | 1.484 | 2,197.0 |
+| V5 Turbo · TensorRT 整段 | 268.2 / 398.5 | 488.2 | 606.4 / 749.4 | 0.174 | 0.0 |
+| V5 Turbo · TensorRT 首窗 | 155.5 / 212.0 | 195.5 | 613.8 / 748.1 | 0.186 | 0.0 |
+| V5 Dev · TensorRT 整段 | 294.6 / 310.6 | 514.6 | 609.6 / 632.6 | 0.175 | 0.0 |
+| V5 Dev · TensorRT 首窗 | 284.4 / 315.8 | 314.4 | 821.5 / 869.2 | 0.249 | 0.0 |
 
-同轮测量中，FP16 的首包延迟下降 **48.0%**，全部整段耗时下降 **45.8%**。
-这条流式 VITS 路径使用 cuDNN `DEFAULT` 卷积算法。对四条文本另行抓取的
-Nsight trace 中，VITS 区间总耗时从 5.24 秒降到 1.65 秒，设备同步从
-1,680 次降到零，GPU kernel 累计时间从 230 ms 增至 865 ms。
+V5 Turbo 的 ORT CUDA 首窗将首包 P50 从 876.5 ms 降到 683.5 ms，断流 P95 为 65.3 ms。两组 TensorRT 首窗的短句断流 P95 都是 0 ms，长句语料仍出现缺口。人工听感仍标为未验证。[首窗连续性与盲听范围](docs/speech-runtime-r1-r2.md#转写音色和连续性)
 
-优化前后同为 FP16 时，最大时长差为 7.84 ms。逐窗对齐后，有声片段最低波形
-相关系数为 0.9986。优化后的 FP16 与 Rust FP32 相比，两条中等文本的音频仍
-分别长约 728 ms 和 188 ms。
+v2ProPlus 全阶段 TensorRT 在启动时构建引擎。启用并行构建后，FP32 加载五份参考的单次对照中，参考缓存为空时就绪用时 102.00 秒，全命中时为 70.05 秒。[参考缓存实测](docs/reference-intelligence.md#缓存与接口验证)
 
-### 之前的实测
+### 同输入对照 GPT-SoVITS
 
-下表是更早的两轮独立测量。旧 FP16 程序也在上方的最新对照里重新运行了一次。
+另一轮 HTTP 试验在同一张 RTX 5070 Ti 上固定 v2ProPlus 原始权重、参考 WAV、中文短句和种子。每组预热后在同一个 HTTP/1.1 连接中串行测 30 次。Python 后端沿用其采样器与声学设置。[复测方法与音频对照](docs/native-v2proplus-tensorrt.md#windows-实测)
 
-| 测试轮次 | 后端 | 首包 | 短句整段 | 中等文本整段 | 全部整段 | RTF |
+| v2ProPlus 后端 | 首包 P50 / P95（ms） | 可听 P50 / P95（ms） | 整段 P50 / P95（ms） |
+| --- | ---: | ---: | ---: |
+| Alice · 全阶段 TensorRT FP32 | 84.92 / 97.25 | 105.08 / 117.40 | 354.33 / 367.13 |
+| Alice · 全阶段 TensorRT FP16 | 73.71 / 91.78 | 93.87 / 111.93 | 265.82 / 311.08 |
+| Alice · ORT CUDA FP32 | 222.79 / 305.36 | 242.95 / 325.52 | 910.72 / 1,163.61 |
+| Alice · ORT CUDA FP16 | 226.97 / 344.10 | 247.13 / 364.25 | 968.46 / 1,241.62 |
+| GPT-SoVITS · Python CUDA | 297.87 / 347.57 | 428.12 / 477.82 | 914.52 / 1,023.14 |
+
+<details>
+<summary>早期 v2Pro CUDA 与 FP16 VITS 实测</summary>
+
+各行是四条相同中文输入的八次请求中位数。VITS 优化对照在同一轮重测了旧版与优化版 FP16。下表延迟均为毫秒。[归档输入与 CUDA trace](https://github.com/mrickjin4698-del/alice-native-tts/blob/6d6f60ef69456a0b3094af8431198a174e051cbf/README.md#benchmarks)
+
+| 轮次 | 后端 | 首包（ms） | 短句全段（ms） | 中句全段（ms） | 全部全段（ms） | RTF |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | 首次 CUDA 直读 | Rust CUDA FP32 | 399 | 715 | 1,810 | 1,175 | 0.270 |
 | 首次 CUDA 直读 | Python CUDA FP16 | 602 | 863 | 1,906 | 1,400 | 0.302 |
-| 首次 FP16 测试 | Rust CUDA FP32 | 342 | 666 | 1,685 | 1,125 | 0.253 |
-| 首次 FP16 测试 | Rust CUDA FP16 | 607 | 1,356 | 3,012 | 2,128 | 0.471 |
-| 首次 FP16 测试 | Python CUDA FP16 | 446 | 716 | 1,357 | 1,074 | 0.236 |
-
-<details>
-<summary>四条测试文本</summary>
-
-- 你好，今天的天气不错。
-- 这杯茶已经凉了。
-- 我把昨天整理的资料放在桌面上了，等你有空时，我们一起看一遍。
-- 公交车还有十分钟就到。我们可以沿着这条路先走一段，到站牌旁边等。
+| 首次 FP16 | Rust CUDA FP32 | 342 | 666 | 1,685 | 1,125 | 0.253 |
+| 首次 FP16 | Rust CUDA FP16 | 607 | 1,356 | 3,012 | 2,128 | 0.471 |
+| 首次 FP16 | Python CUDA FP16 | 446 | 716 | 1,357 | 1,074 | 0.236 |
+| VITS 优化对照 | Rust CUDA FP16（优化前） | 749 | 1,598 | 3,308 | 2,432 | 0.534 |
+| VITS 优化对照 | Rust CUDA FP16（优化后） | 390 | 733 | 2,017 | 1,318 | 0.277 |
+| VITS 优化对照 | Rust CUDA FP32 | 413 | 747 | 1,843 | 1,287 | 0.278 |
+| VITS 优化对照 | Python CUDA FP16 | 616 | 916 | 1,926 | 1,461 | 0.303 |
 
 </details>
 
-其他路径的实测见 [ABI-1 CPU / DirectML](docs/performance.md)、
-[CUDA GPT](docs/performance-r1.1.md)、[CUDA VITS](docs/performance-r1.2.md)、
-[原生 TensorRT GPT](docs/performance-r2.1.md)、
-[ABI-2 扩散模型](docs/performance-native-diffusion.md)及
-[扩散调度](docs/performance-native-diffusion-scheduling.md)。
+复测 HTTP 时，在不同后端中固定清单、文本和预热条件，然后运行。
+
+```powershell
+python tools/benchmark-runtime-http.py --url http://127.0.0.1:8090 --text "我知道了，接下来交给我。" --runs 30 --output ./http-benchmark.json
+```
+
+## 其它项目
+
+| 项目 | 侧重 |
+| --- | --- |
+| Alice Native TTS | Rust 权重直读与应用集成，提供 CLI 管道、JSONL、HTTP 和增量 WebSocket。 |
+| GPT-SoVITS | 上游模型训练、权重制作、音色克隆与 Python 推理。[项目与 API](https://github.com/RVC-Boss/GPT-SoVITS) |
+| AnifLive-TTS | 提供 v2ProPlus 和 V5 Turbo GPU 加速服务，同时提供 WebUI 和 Studio。[v1.5.0 说明](https://github.com/Hiruynk/AnifLive-TTS/releases/tag/v1.5.0) |
+| audio.cpp | 基于 C++ 和 ggml 的多任务音频推理引擎，Alice 通过它接入 Drama 3 Q2。[audio.cpp](https://github.com/0xShug0/audio.cpp) · [Alice 适配](docs/performance-drama3-q2.md) |
+
+AnifLive-TTS v1.5.0 在 RTX 5070 Ti 上公布了以下 HTTP 长连接 PCM 数据，每行 1,000 次请求。其文本、参考和会话设置与 Alice 的 JSONL 基线不同。上面的同输入 HTTP 表用于查看本机 Rust 与 Python 对照。[AnifLive-TTS 原始基准](https://github.com/Hiruynk/AnifLive-TTS/blob/v1.5.0/docs/BENCHMARKS.md#v15-http-measurements)
+
+| AnifLive-TTS 后端 | 首包 P50 / P95（ms） | 可听 P50 / P95（ms） | 整段 P50 / P95（ms） | RTF P50 |
+| --- | ---: | ---: | ---: | ---: |
+| v2ProPlus · TensorRT 11 FP16 | 65.70 / 89.37 | 75.70 / 99.37 | 189.27 / 238.13 | 0.09483 |
+| V5 Turbo · TensorRT 11 / Triton FP16 | 66.89 / 70.29 | 80.93 / 84.33 | 75.98 / 79.93 | 0.04728 |
 
 ## 模型与运行时
 
-| 模型输入 | 运行方式 | 音频输出 |
+| 输入 | 推理路径 | 交付 |
 | --- | --- | --- |
-| v2Pro、v2ProPlus 原始 `.ckpt` 和 `.pth` | Rust，启用 `raw-checkpoint` 并提供共享前端 | 32 kHz，按 token 分块 |
-| v2Pro ABI-1 模型包 | Rust + ONNX Runtime | 32 kHz，有配套流式图时按 token 分块 |
-| v3、v4、V5 Turbo、V5 Dev ABI-2 模型包 | Rust 调度 GPT、扩散和声码器 | 按文本片段交付，v3 为 24 kHz，其余为 48 kHz |
-| v1、v2、v2Pro、v2ProPlus、v3、v4、V5 Turbo、V5 Dev checkpoint | 本机 GPT-SoVITS Python 适配器 | 流式方式和采样率由模型家族决定 |
-| Irodori-TTS、Drama3 Q2 | Irodori 运行时或 audio.cpp | [独立部署说明](docs/standalone.md) |
+| v2Pro / v2ProPlus 原始 checkpoint | Rust 使用共享前端资产，通过 ORT CPU 或 CUDA 执行。v2ProPlus 可用全阶段原生 TensorRT。 | 32 kHz，按语义 token 块交付 |
+| ABI-1 v2Pro ONNX 包 | Rust 与 ONNX Runtime，兼容模型包可选择 GPU 后端。 | 32 kHz，有匹配图时按 token 流式 |
+| ABI-2 v3 / v4 / V5 Turbo / V5 Dev 包 | Rust 调度 GPT、扩散和声码器。 | v3 为 24 kHz，其余为 48 kHz。V5 可选语义首窗。 |
+| 通过 Python 适配器加载的 GPT-SoVITS checkpoint | 本机 GPT-SoVITS 运行时。 | 依模型家族而定 |
+| Irodori-TTS v4.1 Small / Drama 3 Q2 | 分别使用本机 Irodori 运行时或 audio.cpp。 | Irodori 整句日语，Drama 3 流式 44.1 kHz PCM |
 
-`alice-tts pack` 从已导出的 ONNX 图组装 ABI-1 包，可读取 CMUdict、g2p_en
-或已有的前端 JSON。`pack.json` 声明模型包与参考文件。使用者单独提供权重、
-前端资源和参考音频。ABI-1 的 token 流式输出需要 `sovits_stream.onnx`
-和匹配的元数据。[打包工具](docs/standalone.md#原生-abi-1-打包) · [流式图导出工具](tools/export-native-tts-stream.py) · [ABI-2 指南](docs/native-diffusion.md)
+原生前端支持普通话、英语和粤语。日语可选带本地词典的 Rust 前端，韩语使用本机 GPT-SoVITS 分词，推理仍由 Rust 完成。[语言配置](docs/runtime-api.md#cantonese-japanese-and-korean)
 
-Windows 上的兼容 ONNX 模型包可以选择 DirectML。ORT TensorRT EP 使用
-`r1-tensorrt-ep`，Windows x64 原生 TensorRT 11 GPT 使用 `r2-trt-native`，
-搭配 CUDA 声码器可用 `r2-trt-native-cuda-vits`。
-[原生 TensorRT 配置](docs/performance-r2.1.md) · [v2ProPlus 直读与全阶段 TensorRT](docs/native-v2proplus-tensorrt.md) · [CUDA 声码器](docs/performance-r2.2.md) · [CUDA 文本前端](docs/performance-r2.3.md)
-
-<details>
-<summary>从宿主传入 TensorRT GPT 的 KV 长度</summary>
-
-从 ABI-1 包生成 step 图，并在模型加载前选用它。
-
-```powershell
-python tools/prepare-native-active-len.py ./model-pack/gpt_step.onnx ./target/active-len/gpt_step.onnx
-$env:ALICE_NATIVE_TTS_TRT_SHAPE_STEP_ONNX = (Resolve-Path ./target/active-len/gpt_step.onnx).Path
-$env:ALICE_NATIVE_TTS_TRT_CACHE_DIR = Join-Path (Get-Location) 'target/active-len-engines'
-cargo run --locked --release --features "r0-profiling r2-trt-native-cuda-vits" --example r0_profile -- ./model-pack ./target/active-len-profile tensor_rt_native --chunks=24 --warmups=5 --repeats=10 --cuda-vits --cuda-vits-allow-cpu
-```
-
-默认使用包内的 step 图，engine 缓存以图文件的指纹区分。
-
-</details>
-
-### 前端与适用范围
-
-原生前端支持普通话、英语和粤语。日语可启用 Rust 前端并加载本地词典。韩语使用可选的 GPT-SoVITS 分词，推理由 Rust 执行。[配置方式](docs/runtime-api.md#cantonese-japanese-and-korean)
-
-文本规范化覆盖常用的数字、日期、时间、金额、百分比和温度格式。中文轻声、
-儿化以及依赖词性的英文同形异音词仍处于有限覆盖范围。
-
-ABI-1 的 GPT KV 容量为 512 token，语速为 1.0，声学噪声为零。ABI-2 使用
-各家族的扩散设置。取消在推理边界协作处理。模型会话与缓存由宿主管理，
-Project Alice 的桌面适配器负责提供方选择、播放队列和应用事件。
+[独立工具指南](docs/standalone.md) · [运行时 API](docs/runtime-api.md) · [R1 / R2 音质与表达](docs/speech-runtime-r1-r2.md) · [R3 参考库与缓存](docs/reference-intelligence.md)
 
 ## 许可证
 
-Apache-2.0。前端代码及数据的上游署名见 `NOTICE.md`，模型包来源和授权
-记录在各自的 `LICENSES.txt`。[许可证](LICENSE) · [第三方署名](NOTICE.md)
+Apache-2.0。模型权重、前端资源与参考音频沿用各自的许可，模型包的来源记录在 `LICENSES.txt` 中。[许可证](LICENSE) · [第三方署名](NOTICE.md)
