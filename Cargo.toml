@@ -13,7 +13,7 @@ categories = ["multimedia::audio"]
 resolver = "2"
 
 [features]
-raw-checkpoint = ["dep:half", "dep:prost", "dep:repugnant-pickle", "dep:zip", "ort/half"]
+raw-checkpoint = ["dep:half", "dep:prost", "dep:repugnant-pickle", "dep:sha2", "dep:zip", "ort/half"]
 native-ja = ["dep:jpreprocess"]
 pack-tools = ["dep:clap", "dep:ndarray", "dep:ndarray-npy", "dep:sha2"]
 server = ["dep:axum", "dep:futures-util", "dep:sha2", "dep:tokio"]

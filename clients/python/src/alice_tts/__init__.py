@@ -53,15 +53,18 @@ def _expression(profile, intensity):
         if intensity is not None:
             raise ValueError("expression is required with intensity")
         return {}
-    expression = {"profile": profile}
+    expression = dict(profile) if isinstance(profile, dict) else {"profile": profile}
     if intensity is not None:
         expression["intensity"] = intensity
     return {"expression": expression}
 
 
-def _reference(id, wav, text, language):
-    return {"id": id, "wav_base64": b64encode(wav).decode("ascii"),
+def _reference(id, wav, text, language, tags):
+    body = {"id": id, "wav_base64": b64encode(wav).decode("ascii"),
             "text": text, "language": language}
+    if tags is not None:
+        body["tags"] = tags
+    return body
 
 
 def _input(text, segments):
@@ -91,6 +94,7 @@ class PcmStream:
     sample_rate: int
     request_id: str
     chunks: Iterator[bytes]
+    reference_profiles: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -98,6 +102,7 @@ class AsyncPcmStream:
     sample_rate: int
     request_id: str
     chunks: AsyncIterator[bytes]
+    reference_profiles: tuple[str, ...] = ()
 
 
 class SpeechSession:
@@ -107,8 +112,8 @@ class SpeechSession:
     def _send(self, op, **fields):
         self._socket.send(json.dumps({"op": op, **fields}))
 
-    def append(self, text: str):
-        self._send("append", text=text)
+    def append(self, text: str, *, expression=None):
+        self._send("append", text=text, **_expression(expression, None))
 
     def flush(self):
         self._send("flush")
@@ -130,8 +135,8 @@ class AsyncSpeechSession:
     async def _send(self, op, **fields):
         await self._socket.send(json.dumps({"op": op, **fields}))
 
-    async def append(self, text: str):
-        await self._send("append", text=text)
+    async def append(self, text: str, *, expression=None):
+        await self._send("append", text=text, **_expression(expression, None))
 
     async def flush(self):
         await self._send("flush")
@@ -180,8 +185,8 @@ class Client:
     def references(self) -> dict:
         return _check(self._http.get("/v1/references")).json()
 
-    def add_reference(self, id: str, wav: bytes, text: str, *, language: str = "auto") -> dict:
-        return _check(self._http.post("/v1/references", json=_reference(id, wav, text, language))).json()
+    def add_reference(self, id: str, wav: bytes, text: str, *, language: str = "auto", tags: dict | None = None) -> dict:
+        return _check(self._http.post("/v1/references", json=_reference(id, wav, text, language, tags))).json()
 
     def remove_reference(self, id: str) -> None:
         _check(self._http.delete("/v1/references/" + quote(id, safe="")))
@@ -214,6 +219,7 @@ class Client:
             yield PcmStream(
                 int(response.headers["x-sample-rate"]), response.headers["x-request-id"],
                 response.iter_bytes(),
+                tuple(filter(None, response.headers.get("x-reference-profiles", "").split(","))),
             )
 
     def cancel(self, request_id: str) -> dict:
@@ -263,8 +269,8 @@ class AsyncClient:
     async def references(self) -> dict:
         return _check(await self._http.get("/v1/references")).json()
 
-    async def add_reference(self, id: str, wav: bytes, text: str, *, language: str = "auto") -> dict:
-        return _check(await self._http.post("/v1/references", json=_reference(id, wav, text, language))).json()
+    async def add_reference(self, id: str, wav: bytes, text: str, *, language: str = "auto", tags: dict | None = None) -> dict:
+        return _check(await self._http.post("/v1/references", json=_reference(id, wav, text, language, tags))).json()
 
     async def remove_reference(self, id: str) -> None:
         _check(await self._http.delete("/v1/references/" + quote(id, safe="")))
@@ -297,6 +303,7 @@ class AsyncClient:
             yield AsyncPcmStream(
                 int(response.headers["x-sample-rate"]), response.headers["x-request-id"],
                 response.aiter_bytes(),
+                tuple(filter(None, response.headers.get("x-reference-profiles", "").split(","))),
             )
 
     async def cancel(self, request_id: str) -> dict:

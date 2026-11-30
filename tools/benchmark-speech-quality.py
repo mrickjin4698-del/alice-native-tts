@@ -25,6 +25,7 @@ import wave
 import psutil
 
 HERE = Path(__file__).resolve().parent
+DEFAULT_CORPUS = HERE / "speech-quality-corpus.jsonl"
 Worker = runpy.run_path(str(HERE / "check-standalone.py"))["Worker"]
 AUDIBLE_RMS = 32768 * 10 ** (-45 / 20)
 
@@ -178,11 +179,13 @@ class SynthesisFailed(ValueError):
 
 
 def capture(worker, prompt, request_id, selected_language, rate, prebuffer_ms, *,
-            cancel=False, cancel_after_ms=None, on_audio=None):
+            cancel=False, cancel_after_ms=None, on_audio=None, delivery=None):
     start = time.perf_counter()
     request = {"op": "synthesize", "request_id": request_id, "text": prompt["text"]}
     if selected_language is not None:
         request["language"] = selected_language
+    if delivery is not None:
+        request["delivery"] = delivery
     worker.send(request)
     arrivals = []
     pcm = bytearray()
@@ -225,6 +228,10 @@ def capture(worker, prompt, request_id, selected_language, rate, prebuffer_ms, *
         "audio_seconds": duration, "rtf": elapsed / (1000 * duration),
         "chunks": len(arrivals), "sample_rate": rate, "arrivals_ms_and_samples": arrivals,
     }
+    if delivery is not None:
+        if "applied_delivery" not in event:
+            raise ValueError("worker did not acknowledge the requested delivery")
+        result["applied_delivery"] = event["applied_delivery"]
     result.update(acoustic_metrics(pcm, rate))
     offset = 0
     boundary_steps = []
@@ -257,6 +264,9 @@ def paths_for_case(case, config_path, hashes):
             paths.append(file)
             if key == "reference_audio":
                 reference = file
+    for profile in fields.get("reference_profiles", {}).values():
+        if isinstance(profile, dict) and isinstance(profile.get("audio"), str):
+            paths.append((manifest.parent / profile["audio"]).resolve())
     if case.get("reference_audio"):
         reference = (config_path.parent / case["reference_audio"]).resolve()
         paths.append(reference)
@@ -333,6 +343,10 @@ def run_case(case, corpus, config, output, timeout, prebuffer, hashes):
             report["model_load_ms"] = (time.perf_counter() - started) * 1000
             rate = stream_rate(ready)
             report["model"] = ready["model"]
+            if "delivery" in ready:
+                report["delivery_capabilities"] = ready["delivery"]
+            if "delivery" in case:
+                report["requested_delivery"] = case["delivery"]
             index = 0
 
             def say(prompt, cancel=False):
@@ -340,13 +354,19 @@ def run_case(case, corpus, config, output, timeout, prebuffer, hashes):
                 index += 1
                 language = case.get("request_languages", {}).get(prompt["language"])
                 return capture(worker, prompt, f"q{index}", language, rate, prebuffer,
-                               cancel=cancel, cancel_after_ms=case.get("cancel_after_ms"))
+                               cancel=cancel, cancel_after_ms=case.get("cancel_after_ms"),
+                               delivery=case.get("delivery"))
 
             first = chosen[0]
             report["cold"], _ = say(first)
+            report["cold"]["prompt_id"] = first["id"]
+            seen = {(first["language"], first["text"])}
             for _ in range(case.get("warmups", 1)):
                 say(first)
             for prompt in chosen:
+                key = (prompt["language"], prompt["text"])
+                first_seen = key not in seen
+                seen.add(key)
                 try:
                     row, pcm = say(prompt)
                 except SynthesisFailed as error:
@@ -354,7 +374,8 @@ def run_case(case, corpus, config, output, timeout, prebuffer, hashes):
                     continue
                 wav = folder / (prompt["id"] + ".wav")
                 remember_wav(wav, pcm, rate)
-                report["corpus"].append({"prompt": prompt, "wav": wav.relative_to(output).as_posix(), **row})
+                report["corpus"].append({"prompt": prompt, "wav": wav.relative_to(output).as_posix(),
+                                         "first_seen_text": first_seen, **row})
             print(f"{case_id}: {len(report['corpus'])}/{len(chosen)} corpus WAVs", flush=True)
 
             target = selected[latency_id]
@@ -364,6 +385,8 @@ def run_case(case, corpus, config, output, timeout, prebuffer, hashes):
             report["latency_prompt"] = target["id"]
             report["latency_summary"] = summary(report["latency"])
             report["corpus_summary"] = summary(report["corpus"])
+            cold_text = [row for row in report["corpus"] if row["first_seen_text"]]
+            report["cold_text"] = {"count": len(cold_text), "summary": summary(cold_text)}
             report["repeat_unique_pcm_hashes"] = len({r["pcm_sha256"] for r in report["latency"]})
             if cancel_id is not None:
                 target = selected[cancel_id]
@@ -384,20 +407,23 @@ def run_case(case, corpus, config, output, timeout, prebuffer, hashes):
     return report
 
 
-def load_corpus():
-    path = HERE / "speech-quality-corpus.jsonl"
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+def load_corpus(path=DEFAULT_CORPUS):
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    ids = [row["id"] for row in rows]
+    if not ids or len(set(ids)) != len(ids) or not all(re.fullmatch(r"[a-zA-Z0-9_-]+", id) for id in ids):
+        raise ValueError("corpus needs unique, filename-safe prompt IDs")
+    return rows
 
 
 def run(args):
     config = args.config.resolve()
     settings = json.loads(config.read_text(encoding="utf-8"))
-    corpus = load_corpus()
+    corpus = load_corpus(args.corpus)
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     results = {"protocol": "mono PCM16 JSONL", "audibility_threshold_dbfs": -45,
                "playback_prebuffer_ms": args.prebuffer_ms, "config_sha256": hash_file(config),
-               "corpus_sha256": hash_file(HERE / "speech-quality-corpus.jsonl"), "cases": []}
+               "corpus_sha256": hash_file(args.corpus), "cases": []}
     hashes = {}
     for case in settings["cases"]:
         print(f"Running {case['id']}", flush=True)
@@ -596,12 +622,14 @@ def live_radio(args):
 
 
 def blind(args):
-    corpus = {prompt["id"]: prompt["text"] for prompt in load_corpus()}
+    corpus = {prompt["id"]: prompt for prompt in load_corpus(args.corpus)}
     pairs = [(label, corpus[prompt], Path(left).resolve(strict=True), Path(right).resolve(strict=True))
              for label, prompt, left, right in args.pair]
     output = args.output.resolve()
     wavs = output / "audio"
     wavs.mkdir(parents=True, exist_ok=False)
+    if args.reference_audio:
+        shutil.copyfile(args.reference_audio, output / "speaker-reference.wav")
     rng = random.Random(args.seed)
     rng.shuffle(pairs)
     keys = []
@@ -609,15 +637,15 @@ def blind(args):
         ratings = csv.writer(file)
         ratings.writerow(["pair", "sample", "text", "naturalness_1_to_5", "emotion_fit_1_to_5",
                           "voice_similarity_1_to_5", "prosody_1_to_5", "pronunciation_1_to_5",
-                          "radio_fit_1_to_5_if_relevant", "seam_or_noise_notes"])
-        for index, (label, text, left, right) in enumerate(pairs, 1):
+                          "radio_fit_1_to_5_if_relevant", "seam_or_noise_notes", "scene"])
+        for index, (label, prompt, left, right) in enumerate(pairs, 1):
             pair_id = f"pair-{index:02d}"
             sources = [left, right]
             rng.shuffle(sources)
             entry = {"pair": pair_id, "label": label}
             for choice, path in zip(("A", "B"), sources):
                 shutil.copyfile(path, wavs / f"{pair_id}-{choice}.wav")
-                ratings.writerow([pair_id, choice, text, "", "", "", "", "", "", ""])
+                ratings.writerow([pair_id, choice, prompt["text"], "", "", "", "", "", "", "", prompt.get("scene", "")])
                 entry[choice] = str(path)
             keys.append(entry)
     write_json(output / "answer-key.json", {"seed": args.seed, "pairs": keys})
@@ -630,6 +658,7 @@ def main():
     measure = commands.add_parser("run")
     measure.add_argument("--config", type=Path, required=True)
     measure.add_argument("--output", type=Path, required=True)
+    measure.add_argument("--corpus", type=Path, default=DEFAULT_CORPUS)
     measure.add_argument("--timeout", type=int, default=180)
     measure.add_argument("--prebuffer-ms", type=float, default=20)
     measure.set_defaults(action=run)
@@ -650,6 +679,8 @@ def main():
     listen = commands.add_parser("blind", help="randomize local WAV pairs for human listening")
     listen.add_argument("--pair", nargs=4, metavar=("LABEL", "PROMPT_ID", "LEFT_WAV", "RIGHT_WAV"), action="append", required=True)
     listen.add_argument("--output", type=Path, required=True)
+    listen.add_argument("--corpus", type=Path, default=DEFAULT_CORPUS)
+    listen.add_argument("--reference-audio", type=Path, help="Optional same-voice anchor for reviewers")
     listen.add_argument("--seed", type=int, default=1234)
     listen.set_defaults(action=blind)
     args = parser.parse_args()

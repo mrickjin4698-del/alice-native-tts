@@ -8,7 +8,7 @@
 | V5 | Turbo 和 Dev 使用 ABI-2。Turbo 的 TensorRT 首窗和 ORT CUDA 均通过 HTTP 端到端测试 | 整段预取已降低 Dev 的估算断流，低延迟首窗的稳定性与 32 步去噪仍有差距 |
 | 五种语言 | 普通话、英语和粤语可由 Rust 分词。日语可选 Rust 前端和 NAIST-JDIC。原始 checkpoint 支持粤语、日语、韩语参考转写。韩语由本机 GPT-SoVITS 分词，Rust 运行推理 | 韩语的纯 Rust 分词 |
 | HTTP、增量合成与集成 | OpenAI 风格 WAV/PCM，GPT-SoVITS 风格 `/tts` GET/POST。WebSocket 可按标点自动提交或手动刷新。Python 同步和异步客户端支持参考管理和表达强度 | 第三方接口的采样参数、语速和额外分块策略 |
-| 声音与表达 | 直读 v2Pro/v2ProPlus 支持在线 WAV 录入、删除和重启恢复。两者与 V5 Turbo/Dev 都支持整句和分段表达，以及连续声学混合强度。V5 可在同一推理包上配置多份参考条件 | V5 在线 WAV 预处理 |
+| 声音与表达 | v2Pro/v2ProPlus 与 V5 Turbo/Dev 支持按标签逐句选参考并允许显式覆盖。直读 checkpoint 支持在线 WAV 录入、重启后的参考特征复用和显式声学混合。[R3 实验](reference-intelligence.md) | V5 在线 WAV 预处理，更多声音的表达听评 |
 | 平台与训练 | Windows x64 CPU、CUDA 及适用模型的原生 TensorRT。已有 CLI 和管道适合应用嵌入 | Linux Docker、Apple Silicon 和 Studio 训练暂缓 |
 
 [接入文档](runtime-api.md) · [V5 首窗实验](performance-v5-prefix-continuity.md) · [AnifLive-TTS SDK](https://github.com/Hiruynk/AnifLive-TTS/blob/main/docs/SDK_EN.md)

@@ -5,7 +5,10 @@ mod trt;
 
 mod prefetch;
 
-use super::{valid_reference_id, ModelFamily, MAX_REFERENCE_PROFILES};
+use super::{
+    reference::ReferenceSelection, valid_reference_id, ModelFamily, ReferenceMetadata,
+    MAX_REFERENCE_PROFILES,
+};
 use crate::{
     check,
     frontend::Frontend,
@@ -71,6 +74,8 @@ pub(super) struct Pack {
     sovits_checkpoint_sha256: Option<String>,
     #[serde(default)]
     reference_profiles: BTreeMap<String, PathBuf>,
+    #[serde(default)]
+    pub(super) reference_tags: BTreeMap<String, ReferenceMetadata>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -142,6 +147,16 @@ impl Pack {
                 .any(|id| !valid_reference_id(id))
         {
             return Err(invalid("invalid V5 reference profiles"));
+        }
+        for (id, metadata) in &pack.reference_tags {
+            if !pack.reference_profiles.contains_key(id) {
+                return Err(invalid(format!(
+                    "reference_tags contains unknown profile {id}"
+                )));
+            }
+            metadata
+                .validate()
+                .map_err(|error| invalid(error.to_string()))?;
         }
         for file in FILES {
             if !dir.join(file).is_file() {
@@ -706,29 +721,31 @@ impl Session {
     pub(super) fn synthesize(
         &mut self,
         text: &str,
-        profile: &str,
-        intensity: f32,
+        requested: ReferenceSelection<'_>,
         cancel: &impl Fn() -> bool,
         mut emit: impl FnMut(&[f32]),
     ) -> Result<()> {
-        let use_default = profile == "default" || intensity == 0.0;
-        let selected = if use_default {
-            &self.reference
-        } else {
-            self.profiles
-                .get(profile)
-                .ok_or_else(|| invalid("unknown V5 reference profile"))?
+        let lookup = |id| {
+            if id == "default" || requested.intensity == 0.0 {
+                Ok(&self.reference)
+            } else {
+                self.profiles
+                    .get(id)
+                    .ok_or_else(|| invalid("unknown V5 reference profile"))
+            }
         };
-        let mixed = (!use_default && intensity < 1.0)
+        let selected = lookup(requested.profile)?;
+        let acoustics = lookup(requested.acoustic_profile.unwrap_or(requested.profile))?;
+        let mixed = (!std::ptr::eq(acoustics, &self.reference) && requested.intensity < 1.0)
             .then(|| {
                 self.reference
                     .acoustics
-                    .blend(&selected.acoustics, intensity)
+                    .blend(&acoustics.acoustics, requested.intensity)
             })
             .transpose()?;
         let reference = ReferenceInput {
             prompt: &selected.prompt,
-            acoustics: mixed.as_ref().unwrap_or(&selected.acoustics),
+            acoustics: mixed.as_ref().unwrap_or(&acoustics.acoustics),
         };
         let mut timings = Timings::default();
         if let (true, Gpt::Onnx(gpt)) = (self.gpt_prefetch, &mut self.gpt) {

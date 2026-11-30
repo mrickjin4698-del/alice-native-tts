@@ -1,13 +1,21 @@
 //! Model discovery and local synthesis sessions for standalone applications.
 
 mod checkpoint;
+mod delivery;
 mod diffusion;
 mod drama3;
 mod irodori;
 pub(crate) mod phonemizer;
 mod python_worker;
+mod reference;
+
+pub use delivery::{
+    AppliedDelivery, Delivery, DeliveryCapabilities, DeliveryError, DeliveryMode, DeliveryProfile,
+};
+pub use reference::{ReferenceBank, ReferenceExpression, ReferenceMetadata, ReferenceTags};
 
 use crate::{validate_pack, validate_streaming_pack, Backend, Config, Error, NativeTts, Pack};
+use reference::ReferenceSelection;
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -166,6 +174,8 @@ pub(crate) struct ReferenceProfile {
     pub(crate) text: String,
     #[serde(default = "automatic_language")]
     pub(crate) language: String,
+    #[cfg_attr(not(feature = "raw-checkpoint"), allow(dead_code))]
+    pub(crate) tags: Option<ReferenceTags>,
 }
 
 pub const MAX_REFERENCE_PROFILES: usize = 8;
@@ -355,6 +365,9 @@ impl Model {
                     {
                         return Err(invalid(format!("invalid reference profile {id}")));
                     }
+                    if let Some(tags) = &profile.tags {
+                        tags.validate()?;
+                    }
                     profile.audio =
                         existing_file(parent.join(&profile.audio), "profile reference audio")?;
                 }
@@ -433,6 +446,7 @@ pub struct Session {
     engine: Engine,
     info: ModelInfo,
     default_language: Option<String>,
+    reference_bank: ReferenceBank,
 }
 
 impl Session {
@@ -457,6 +471,27 @@ impl Session {
             #[cfg(feature = "raw-checkpoint")]
             ModelSource::NativeCheckpoint(_, manifest) => Some(manifest.default_language.clone()),
             _ => None,
+        };
+        let reference_bank = ReferenceBank {
+            default_language: default_language.clone(),
+            profiles: match &model.source {
+                #[cfg(feature = "raw-checkpoint")]
+                ModelSource::NativeCheckpoint(_, manifest) => manifest
+                    .reference_profiles
+                    .iter()
+                    .filter_map(|(id, profile)| {
+                        Some((
+                            id.clone(),
+                            ReferenceMetadata {
+                                language: profile.language.clone(),
+                                tags: profile.tags.clone()?,
+                            },
+                        ))
+                    })
+                    .collect(),
+                ModelSource::Diffusion(_, pack) => pack.reference_tags.clone(),
+                _ => BTreeMap::new(),
+            },
         };
         let multilingual =
             std::env::var("ALICE_NATIVE_TTS_MULTILINGUAL_FRONTEND").as_deref() == Ok("1");
@@ -588,6 +623,7 @@ impl Session {
             engine,
             info,
             default_language,
+            reference_bank,
         })
     }
 
@@ -615,6 +651,10 @@ impl Session {
         }
     }
 
+    pub fn reference_bank(&self) -> &ReferenceBank {
+        &self.reference_bank
+    }
+
     pub fn accepts_reference_wav(&self) -> bool {
         matches!(&self.engine, Engine::Native(native) if native.accepts_reference_wav())
     }
@@ -625,6 +665,18 @@ impl Session {
         wav: &[u8],
         text: &str,
         language: &str,
+        cancelled: &impl Fn() -> bool,
+    ) -> SessionResult<()> {
+        self.add_tagged_reference_wav(id, wav, text, language, None, cancelled)
+    }
+
+    pub fn add_tagged_reference_wav(
+        &mut self,
+        id: &str,
+        wav: &[u8],
+        text: &str,
+        language: &str,
+        tags: Option<ReferenceTags>,
         cancelled: &impl Fn() -> bool,
     ) -> SessionResult<()> {
         if !valid_reference_id(id) || text.trim().is_empty() || text.chars().count() > 512 {
@@ -641,16 +693,101 @@ impl Session {
         let Engine::Native(native) = &mut self.engine else {
             return Err(invalid("this model does not accept WAV references"));
         };
+        if let Some(tags) = &tags {
+            tags.validate()?;
+        }
         native
             .add_reference_wav(id, wav, text, language, cancelled)
-            .map_err(native_error)
+            .map_err(native_error)?;
+        if let Some(tags) = tags {
+            self.reference_bank.profiles.insert(
+                id.into(),
+                ReferenceMetadata {
+                    language: language.into(),
+                    tags,
+                },
+            );
+        }
+        Ok(())
     }
 
     pub fn remove_reference(&mut self, id: &str) -> SessionResult<()> {
         let Engine::Native(native) = &mut self.engine else {
             return Err(invalid("this model does not accept WAV references"));
         };
-        native.remove_reference(id).map_err(native_error)
+        native.remove_reference(id).map_err(native_error)?;
+        self.reference_bank.profiles.remove(id);
+        Ok(())
+    }
+
+    /// Expose the controls supported by the active voice and its prepared references.
+    pub fn delivery_capabilities(&self) -> DeliveryCapabilities {
+        self.reference_bank
+            .delivery_capabilities(self.expressions())
+    }
+
+    /// Apply an optional utterance direction through the model's conditioning.
+    ///
+    /// A requested control that cannot be mapped returns `DeliveryError::Unsupported`
+    /// before synthesis. The result reports the effective reference and intensity.
+    pub fn synthesize_with_delivery(
+        &mut self,
+        text: &str,
+        language: Option<&str>,
+        delivery: &Delivery,
+        cancelled: &impl Fn() -> bool,
+        emit: impl FnMut(&[i16]) -> SessionResult<()>,
+    ) -> Result<(u64, AppliedDelivery), DeliveryError> {
+        check(cancelled)?;
+        let applied =
+            self.reference_bank
+                .resolve_delivery(delivery, &self.expressions(), language, text)?;
+        let samples = self.synthesize_with_strength(
+            text,
+            language,
+            Some(&applied.reference),
+            applied.intensity,
+            cancelled,
+            emit,
+        )?;
+        Ok((samples, applied))
+    }
+
+    /// Select a reference for this utterance from explicit or automatic expression settings.
+    pub fn synthesize_with_reference(
+        &mut self,
+        text: &str,
+        language: Option<&str>,
+        expression: Option<&ReferenceExpression>,
+        cancelled: &impl Fn() -> bool,
+        emit: impl FnMut(&[i16]) -> SessionResult<()>,
+    ) -> SessionResult<u64> {
+        let Some(expression) = expression else {
+            return self.synthesize(text, language, cancelled, emit);
+        };
+        let profiles = if expression.profile.is_some() || expression.acoustic_profile.is_some() {
+            self.expressions()
+        } else {
+            Vec::new()
+        };
+        expression.validate(&profiles)?;
+        let (profile, intensity) = self.reference_bank.select(Some(expression), language, text);
+        let profile = profile.to_owned();
+        let acoustic_profile = expression
+            .acoustic_profile
+            .as_deref()
+            .filter(|_| expression.enabled != Some(false) && intensity > 0.0);
+        self.synthesize_conditioned(
+            text,
+            language,
+            ReferenceSelection {
+                profile: &profile,
+                intensity,
+                acoustic_profile,
+            },
+            cancelled,
+            emit,
+        )
     }
 
     /// Use a preloaded reference profile for this utterance.
@@ -673,18 +810,44 @@ impl Session {
         expression: Option<&str>,
         intensity: f32,
         cancelled: &impl Fn() -> bool,
+        emit: impl FnMut(&[i16]) -> SessionResult<()>,
+    ) -> SessionResult<u64> {
+        self.synthesize_conditioned(
+            text,
+            language,
+            ReferenceSelection {
+                profile: expression.unwrap_or("default"),
+                intensity,
+                acoustic_profile: None,
+            },
+            cancelled,
+            emit,
+        )
+    }
+
+    fn synthesize_conditioned(
+        &mut self,
+        text: &str,
+        language: Option<&str>,
+        reference: ReferenceSelection<'_>,
+        cancelled: &impl Fn() -> bool,
         mut emit: impl FnMut(&[i16]) -> SessionResult<()>,
     ) -> SessionResult<u64> {
         check(cancelled)?;
-        if !(0.0..=1.0).contains(&intensity) {
+        if !(0.0..=1.0).contains(&reference.intensity) {
             return Err(invalid("expression intensity must be between 0 and 1"));
         }
         if let Engine::Native(native) = &mut self.engine {
             native
-                .select_reference(expression.unwrap_or("default"), intensity)
+                .select_reference(
+                    reference.profile,
+                    reference.intensity,
+                    reference.acoustic_profile,
+                )
                 .map_err(native_error)?;
         } else if !matches!(&self.engine, Engine::Diffusion(_))
-            && expression.is_some_and(|id| id != "default")
+            && (reference.profile != "default"
+                || reference.acoustic_profile.is_some_and(|id| id != "default"))
         {
             return Err(invalid("this model has no reference profiles"));
         }
@@ -740,13 +903,7 @@ impl Session {
                 .synthesize_streaming(text, &stop, |audio, _| forward(audio))
                 .map(|_| ()),
             Engine::Native(native) => native.synthesize(text, &stop).map(|audio| forward(&audio)),
-            Engine::Diffusion(session) => session.synthesize(
-                text,
-                expression.unwrap_or("default"),
-                intensity,
-                &stop,
-                forward,
-            ),
+            Engine::Diffusion(session) => session.synthesize(text, reference, &stop, forward),
             Engine::Python(_) | Engine::Drama3(_) => unreachable!("PCM synthesis returns above"),
         };
         if let Some(error) = error {

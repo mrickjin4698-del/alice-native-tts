@@ -1,4 +1,6 @@
-use alice_native_tts::session::{Device, Session, SessionError, SessionResult};
+use alice_native_tts::session::{
+    Delivery, DeliveryError, Device, ReferenceExpression, Session, SessionError, SessionResult,
+};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -14,6 +16,8 @@ enum Request {
         request_id: String,
         text: String,
         language: Option<String>,
+        expression: Option<ReferenceExpression>,
+        delivery: Option<Delivery>,
     },
     Cancel {
         request_id: String,
@@ -30,6 +34,8 @@ struct Job {
     request_id: String,
     text: String,
     language: Option<String>,
+    expression: Option<ReferenceExpression>,
+    delivery: Option<Delivery>,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -67,9 +73,17 @@ fn read_requests(output: &Output, state: &State, jobs: Sender<Job>) -> SessionRe
                 request_id,
                 text,
                 language,
+                expression,
+                delivery,
             } => {
                 if request_id.trim().is_empty() {
                     reject(output, Some(&request_id), "request_id is empty")?;
+                } else if expression.is_some() && delivery.is_some() {
+                    reject(
+                        output,
+                        Some(&request_id),
+                        "provide either delivery or expression",
+                    )?;
                 } else if active.is_some() {
                     reject(output, Some(&request_id), "worker is already synthesizing")?;
                 } else {
@@ -83,6 +97,8 @@ fn read_requests(output: &Output, state: &State, jobs: Sender<Job>) -> SessionRe
                             request_id,
                             text,
                             language,
+                            expression,
+                            delivery,
                             cancelled,
                         })
                         .is_err()
@@ -127,6 +143,7 @@ pub(super) fn run(mut session: Session, device: Device) -> SessionResult<()> {
             "channels": 1,
             "device": device,
             "model": session.info(),
+            "delivery": session.delivery_capabilities(),
         }),
     )?;
     let state: Arc<State> = Arc::new(Mutex::new(None));
@@ -146,7 +163,7 @@ pub(super) fn run(mut session: Session, device: Device) -> SessionResult<()> {
 
     for job in pending {
         let cancelled = || job.cancelled.load(Ordering::Relaxed);
-        let result = session.synthesize(&job.text, job.language.as_deref(), &cancelled, |pcm| {
+        let emit = |pcm: &[i16]| {
             let bytes: Vec<_> = pcm.iter().flat_map(|sample| sample.to_le_bytes()).collect();
             send(
                 &output,
@@ -157,16 +174,45 @@ pub(super) fn run(mut session: Session, device: Device) -> SessionResult<()> {
                     "pcm": STANDARD.encode(bytes),
                 }),
             )
-        });
+        };
+        let result = match job.delivery.as_ref() {
+            Some(delivery) => session
+                .synthesize_with_delivery(
+                    &job.text,
+                    job.language.as_deref(),
+                    delivery,
+                    &cancelled,
+                    emit,
+                )
+                .map(|(samples, applied)| (samples, Some(applied))),
+            None => session
+                .synthesize_with_reference(
+                    &job.text,
+                    job.language.as_deref(),
+                    job.expression.as_ref(),
+                    &cancelled,
+                    emit,
+                )
+                .map(|samples| (samples, None))
+                .map_err(DeliveryError::from),
+        };
         let mut active = state.lock().expect("request state mutex");
         let event = if cancelled() {
             json!({ "type": "cancelled", "request_id": job.request_id })
         } else {
             match result {
-                Ok(samples) => {
-                    json!({ "type": "done", "request_id": job.request_id, "samples": samples })
+                Ok((samples, applied)) => {
+                    let mut done =
+                        json!({ "type": "done", "request_id": job.request_id, "samples": samples });
+                    if let Some(applied) = applied {
+                        done["applied_delivery"] = json!(applied);
+                    }
+                    done
                 }
-                Err(SessionError::Cancelled) => {
+                Err(DeliveryError::Unsupported(message)) => {
+                    json!({ "type": "error", "request_id": job.request_id, "code": "unsupported_delivery", "message": message })
+                }
+                Err(DeliveryError::Session(SessionError::Cancelled)) => {
                     json!({ "type": "cancelled", "request_id": job.request_id })
                 }
                 Err(error) => {

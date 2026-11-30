@@ -11,7 +11,8 @@ mod ui;
 
 use super::invalid;
 use alice_native_tts::session::{
-    Device, Model, ModelInfo, Session, SessionError, SessionOptions, SessionResult,
+    Device, Model, ModelInfo, ReferenceBank, ReferenceExpression as Expression, Session,
+    SessionError, SessionOptions, SessionResult,
 };
 use axum::extract::{
     rejection::JsonRejection,
@@ -47,6 +48,7 @@ const SOCKET_TIMEOUT: Duration = Duration::from_secs(15);
 struct SpeechRequest {
     text: String,
     language: Option<String>,
+    expression: Option<Expression>,
 }
 
 #[derive(Deserialize)]
@@ -139,24 +141,6 @@ impl Cancellation {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Expression {
-    profile: String,
-    enabled: Option<bool>,
-    intensity: Option<f32>,
-}
-
-impl Expression {
-    fn selection(&self) -> (&str, f32) {
-        if self.enabled == Some(false) {
-            ("default", 1.0)
-        } else {
-            (&self.profile, self.intensity.unwrap_or(1.0))
-        }
-    }
-}
-
 struct Segment {
     text: String,
     expression: Option<Expression>,
@@ -169,7 +153,7 @@ enum Input {
 }
 
 enum Fragment {
-    Text(String),
+    Text(Segment),
     Flush,
 }
 
@@ -207,6 +191,7 @@ struct Synthesis {
     audio: mpsc::Receiver<Output>,
     done: oneshot::Receiver<SessionResult<u64>>,
     active: ActiveModel,
+    reference_profiles: Vec<String>,
     id: String,
     _permit: Arc<OwnedSemaphorePermit>,
 }
@@ -221,7 +206,7 @@ impl Synthesis {
     }
 
     fn metadata(&self) -> Value {
-        json!({
+        let mut metadata = json!({
             "type": "start",
             "request_id": self.id,
             "model": self.active.selection.model,
@@ -230,7 +215,11 @@ impl Synthesis {
             "channels": 1,
             "pcm_format": "s16le",
             "streaming": self.active.info.streaming,
-        })
+        });
+        if !self.reference_profiles.is_empty() {
+            metadata["reference_profiles"] = json!(self.reference_profiles);
+        }
+        metadata
     }
 }
 
@@ -250,9 +239,19 @@ struct ActiveModel {
     accepts_reference_wav: bool,
     #[serde(skip)]
     references: Vec<references::Reference>,
+    #[serde(skip)]
+    reference_bank: ReferenceBank,
 }
 
 impl ActiveModel {
+    fn validate_expression(&self, expression: Option<&Expression>) -> Result<(), ApiError> {
+        expression.map_or(Ok(()), |expression| {
+            expression
+                .validate(&self.expressions)
+                .map_err(|error| ApiError::invalid(error.to_string()))
+        })
+    }
+
     fn sample_rate(&self) -> u32 {
         self.info.sample_rate.expect("loaded model sample rate")
     }
@@ -319,25 +318,6 @@ impl ServerState {
         {
             return Err(ApiError::invalid("language is unsupported by this model"));
         }
-        let validate_expression = |expression: Option<&Expression>| {
-            if let Some(expression) = expression {
-                if expression
-                    .intensity
-                    .is_some_and(|value| !(0.0..=1.0).contains(&value))
-                {
-                    return Err(ApiError::invalid(
-                        "expression intensity must be between 0 and 1",
-                    ));
-                }
-                let (id, _) = expression.selection();
-                if id != "default" && !active.expressions.iter().any(|profile| profile == id) {
-                    return Err(ApiError::invalid(
-                        "reference profile is unsupported by this model",
-                    ));
-                }
-            }
-            Ok(())
-        };
         let limit = active.max_text_chars();
         let validate_text = |text: &str| {
             if text.trim().is_empty() || text.chars().count() > limit {
@@ -348,17 +328,33 @@ impl ServerState {
                 Ok(())
             }
         };
-        validate_expression(expression.as_ref())?;
-        match &input {
-            Input::Text(text) => validate_text(text)?,
+        active.validate_expression(expression.as_ref())?;
+        let resolve = |text: &str, expression: Option<&Expression>| {
+            active
+                .reference_bank
+                .select(expression, language.as_deref(), text)
+                .0
+                .to_owned()
+        };
+        let reference_profiles = match &input {
+            Input::Text(text) => {
+                validate_text(text)?;
+                vec![resolve(text, expression.as_ref())]
+            }
             Input::Segments(parts) => {
+                let mut profiles = Vec::with_capacity(parts.len());
                 for segment in parts {
                     validate_text(&segment.text)?;
-                    validate_expression(segment.expression.as_ref())?;
+                    active.validate_expression(segment.expression.as_ref())?;
+                    profiles.push(resolve(
+                        &segment.text,
+                        segment.expression.as_ref().or(expression.as_ref()),
+                    ));
                 }
+                profiles
             }
-            Input::Fragments(_) => {}
-        }
+            Input::Fragments(_) => Vec::new(),
+        };
 
         let id = match request_id {
             Some(id)
@@ -397,6 +393,7 @@ impl ServerState {
         });
         Ok(Synthesis {
             active,
+            reference_profiles,
             cancelled,
             audio: pcm,
             done: completion,
@@ -412,7 +409,7 @@ impl ServerState {
             None,
             None,
             None,
-            None,
+            request.expression,
         )
     }
 
@@ -509,6 +506,7 @@ async fn capabilities(State(state): State<ServerState>) -> Json<Value> {
         "model_activation": "/v1/models/activate",
         "expressions": "/v1/expressions",
         "expression_intensity": [0.0, 1.0],
+        "automatic_reference": active.as_ref().is_some_and(|active| !active.reference_bank.profiles().is_empty()),
         "references": "/v1/references",
         "gpt_sovits_tts": "/tts",
         "cancellation": "/v1/audio/cancel",
@@ -537,13 +535,19 @@ async fn models(State(state): State<ServerState>) -> Json<Value> {
 }
 
 async fn expressions(State(state): State<ServerState>) -> Json<Value> {
-    let profiles = state
-        .active()
-        .map(|active| active.expressions)
-        .unwrap_or_default();
-    let data: Vec<_> = profiles
-        .into_iter()
-        .map(|id| json!({"id": id, "mode": "reference"}))
+    let active = state.active();
+    let data: Vec<_> = active
+        .iter()
+        .flat_map(|active| {
+            active.expressions.iter().map(|id| {
+                let mut entry = json!({"id": id, "mode": "reference"});
+                if let Some(metadata) = active.reference_bank.profiles().get(id) {
+                    entry["language"] = json!(metadata.language);
+                    entry["tags"] = json!(metadata.tags);
+                }
+                entry
+            })
+        })
         .collect();
     Json(json!({"object": "list", "data": data}))
 }
@@ -689,14 +693,10 @@ fn run_job(session: &mut Session, mut job: Job, stopping: &AtomicBool, trace: bo
     }
     let cancelled = || job.cancelled.is_cancelled() || stopping.load(Ordering::Relaxed);
     let mut synthesize = |text: &str, expression: Option<&Expression>| {
-        let (profile, intensity) = expression
-            .or(job.expression.as_ref())
-            .map_or(("default", 1.0), Expression::selection);
-        session.synthesize_with_strength(
+        session.synthesize_with_reference(
             text,
             job.language.as_deref(),
-            Some(profile),
-            intensity,
+            expression.or(job.expression.as_ref()),
             &cancelled,
             |pcm| {
                 if let Some(started) = first_pcm.take() {
@@ -721,7 +721,9 @@ fn run_job(session: &mut Session, mut job: Job, stopping: &AtomicBool, trace: bo
                     return Err(SessionError::Cancelled);
                 }
                 match fragment {
-                    Fragment::Text(text) => samples += synthesize(&text, None)?,
+                    Fragment::Text(segment) => {
+                        samples += synthesize(&segment.text, segment.expression.as_ref())?;
+                    }
                     Fragment::Flush => job
                         .audio
                         .blocking_send(Output::Flushed(samples))
@@ -791,6 +793,7 @@ impl Loader {
                 expressions,
                 accepts_reference_wav,
                 references,
+                reference_bank: session.reference_bank().clone(),
             },
             session,
         ))
@@ -821,6 +824,7 @@ impl Loader {
             &|| self.stopping.load(Ordering::Relaxed),
         )?;
         current.expressions = session.expressions();
+        current.reference_bank = session.reference_bank().clone();
         *active.write().expect("active model lock") = Some(current);
         Ok(result)
     }

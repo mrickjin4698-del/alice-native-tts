@@ -42,6 +42,7 @@ def request(connection, route, payload, prebuffer_ms, wav_path=None):
     if response.status != 200:
         raise ValueError(f"HTTP {response.status}: {response.read().decode(errors='replace')}")
     rate = int(response.getheader("X-Sample-Rate"))
+    references = response.getheader("X-Reference-Profiles")
     if not response.chunked or rate <= 0 or response.getheader("X-PCM-Format") != "s16le":
         raise ValueError("response is missing the expected chunked PCM headers")
 
@@ -84,6 +85,7 @@ def request(connection, route, payload, prebuffer_ms, wav_path=None):
         "sample_rate": rate,
         "http_reads": len(arrivals),
         "pcm_sha256": hashlib.sha256(audio).hexdigest(),
+        **({"reference_profiles": references.split(",")} if references else {}),
     }
 
 

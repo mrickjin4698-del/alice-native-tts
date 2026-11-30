@@ -194,9 +194,8 @@ async fn compat(state: &ServerState, input: CompatInput) -> Result<Response, Api
         .reference_id
         .filter(|id| !id.is_empty())
         .map(|profile| Expression {
-            profile,
-            enabled: None,
-            intensity: None,
+            profile: Some(profile),
+            ..Expression::default()
         });
     let language = input
         .text_lang
@@ -258,6 +257,11 @@ fn audio_response(content_type: &'static str, synthesis: &Synthesis, body: Body)
         HeaderValue::from(synthesis.active.sample_rate()),
     );
     headers.insert("x-audio-channels", HeaderValue::from_static("1"));
+    headers.insert(
+        "x-reference-profiles",
+        HeaderValue::from_str(&synthesis.reference_profiles.join(","))
+            .expect("valid reference IDs"),
+    );
     response
 }
 

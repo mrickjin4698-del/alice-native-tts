@@ -28,6 +28,9 @@ use ort::{
     value::{DynValue, Tensor},
 };
 use std::collections::BTreeMap;
+
+#[cfg(feature = "raw-checkpoint")]
+mod reference_cache;
 #[cfg(feature = "r0-profiling")]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
@@ -1111,9 +1114,10 @@ pub struct NativeTts {
     full_trt: bool,
     reference: Conditioning,
     mixed_acoustics: Option<AcousticReference>,
+    acoustic_override: Option<String>,
     selected_reference: String,
     alternate_references: BTreeMap<String, Conditioning>,
-    reference_sessions: Option<Box<ReferenceSessions>>,
+    reference_runtime: Option<Box<ReferenceRuntime>>,
     streaming: bool,
     #[cfg(feature = "r0-profiling")]
     ort_profiling: bool,
@@ -1175,6 +1179,15 @@ pub(crate) struct ReferenceOptions<'a> {
     pub(crate) profiles: &'a BTreeMap<String, ReferenceProfile>,
     pub(crate) phonemizer: Option<Phonemizer>,
     pub(crate) online: bool,
+}
+
+struct ReferenceRuntime {
+    dir: PathBuf,
+    voice: VoiceSource,
+    full_trt: bool,
+    sessions: Option<ReferenceSessions>,
+    #[cfg(feature = "raw-checkpoint")]
+    cache: Option<reference_cache::Cache>,
 }
 
 struct ReferenceSessions {
@@ -1276,6 +1289,66 @@ impl ReferenceSessions {
             reference_features,
             prompt_tokens,
         })
+    }
+}
+
+impl ReferenceRuntime {
+    fn prepare(
+        &mut self,
+        frontend: &mut Frontend,
+        wav: &[u8],
+        text: &str,
+        language: Option<&str>,
+        cancel: &impl Fn() -> bool,
+    ) -> Result<Conditioning> {
+        check(cancel)?;
+        #[cfg(feature = "raw-checkpoint")]
+        let cache = self.cache.as_ref().and_then(|cache| {
+            cache
+                .key(wav, text, language, frontend.has_phonemizer())
+                .map(|key| (cache, key))
+        });
+        #[cfg(feature = "raw-checkpoint")]
+        if let Some((cache, key)) = &cache {
+            let _trace = LoadTrace::begin("reference_cache_read");
+            match cache.read(key) {
+                Ok(Some(reference)) => {
+                    let _hit = LoadTrace::begin("reference_cache_hit");
+                    return Ok(reference);
+                }
+                Ok(None) => {}
+                Err(error) => eprintln!("alice-tts: rebuilding reference cache entry: {error}"),
+            }
+        }
+        let trace = LoadTrace::begin("read_reference_audio");
+        let audio = audio::reference_bytes(wav)?;
+        drop(trace);
+        if self.sessions.is_none() {
+            let _trace = LoadTrace::begin("reference_cpu_session_load");
+            self.sessions = Some(ReferenceSessions::load(
+                &self.dir,
+                &mut self.voice,
+                self.full_trt,
+                cancel,
+            )?);
+        }
+        frontend.set_language(language);
+        let prepared = self
+            .sessions
+            .as_mut()
+            .expect("reference sessions loaded")
+            .prepare(frontend, audio, text, cancel);
+        frontend.set_language(None);
+        let prepared = prepared?;
+        check(cancel)?;
+        #[cfg(feature = "raw-checkpoint")]
+        if let Some((cache, key)) = cache {
+            let _trace = LoadTrace::begin("reference_cache_write");
+            if let Err(error) = cache.write(&key, &prepared) {
+                eprintln!("alice-tts: could not write reference cache entry: {error}");
+            }
+        }
+        Ok(prepared)
     }
 }
 
@@ -1407,6 +1480,8 @@ impl NativeTts {
             &reference_path,
             reference_text,
             VoiceSource::Pack,
+            #[cfg(feature = "raw-checkpoint")]
+            None,
             ReferenceOptions {
                 language: None,
                 profiles: &BTreeMap::new(),
@@ -1435,6 +1510,27 @@ impl NativeTts {
                 "checkpoint requires a reference WAV and transcript",
             ));
         };
+        let cache = if let Some(directory) =
+            std::env::var_os("ALICE_NATIVE_TTS_REFERENCE_CACHE_DIR").filter(|path| !path.is_empty())
+        {
+            let execution = format!("{family:?}/{precision:?}/{:?}", config.backend);
+            match reference_cache::Cache::open(
+                directory.into(),
+                [gpt, sovits],
+                &config.model_dir,
+                &execution,
+                cancel,
+            ) {
+                Ok(cache) => Some(cache),
+                Err(crate::Error::Cancelled) => return Err(crate::Error::Cancelled),
+                Err(error) => {
+                    eprintln!("alice-tts: reference feature cache is unavailable: {error}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let graphs =
             crate::checkpoint_native::VoiceGraphs::open(gpt, sovits, family, precision, cancel)?;
         Self::load_resolved(
@@ -1442,6 +1538,7 @@ impl NativeTts {
             reference,
             transcript,
             VoiceSource::Checkpoint(Box::new(graphs)),
+            cache,
             references,
             cancel,
         )
@@ -1451,7 +1548,8 @@ impl NativeTts {
         config: &Config,
         reference_path: &Path,
         reference_text: &str,
-        mut voice: VoiceSource,
+        voice: VoiceSource,
+        #[cfg(feature = "raw-checkpoint")] cache: Option<reference_cache::Cache>,
         references: ReferenceOptions<'_>,
         cancel: &impl Fn() -> bool,
     ) -> Result<Self> {
@@ -1491,34 +1589,45 @@ impl NativeTts {
         let mut frontend = Frontend::load_graphs(dir, frontend_session_backend, full_trt)?;
         drop(_trace);
         check(cancel)?;
-        let trace = LoadTrace::begin("reference_cpu_session_load");
-        let mut reference_sessions = ReferenceSessions::load(dir, &mut voice, full_trt, cancel)?;
-        drop(trace);
         if let Some(phonemizer) = references.phonemizer {
             frontend.set_phonemizer(phonemizer);
         }
-        frontend.set_language(references.language);
-        let trace = LoadTrace::begin("read_reference_audio");
-        let audio = audio::reference(reference_path)?;
-        drop(trace);
-        let reference = reference_sessions.prepare(&mut frontend, audio, reference_text, cancel)?;
+        let mut reference_runtime = ReferenceRuntime {
+            dir: dir.clone(),
+            voice,
+            full_trt,
+            sessions: None,
+            #[cfg(feature = "raw-checkpoint")]
+            cache,
+        };
+        let reference = reference_runtime.prepare(
+            &mut frontend,
+            &audio::reference_file_bytes(reference_path)?,
+            reference_text,
+            references.language,
+            cancel,
+        )?;
         let mut alternate_references = BTreeMap::new();
         for (id, profile) in references.profiles {
             check(cancel)?;
-            frontend.set_language(Some(&profile.language));
-            let audio = audio::reference(&profile.audio)?;
-            let prepared =
-                reference_sessions.prepare(&mut frontend, audio, &profile.text, cancel)?;
+            let prepared = reference_runtime.prepare(
+                &mut frontend,
+                &audio::reference_file_bytes(&profile.audio)?,
+                &profile.text,
+                Some(&profile.language),
+                cancel,
+            )?;
             alternate_references.insert(id.clone(), prepared);
         }
-        frontend.set_language(None);
-        // Release reference-only executors unless the caller accepts new references.
-        let reference_sessions = references.online.then(|| Box::new(reference_sessions));
+        if !references.online {
+            reference_runtime.sessions = None;
+        }
+        let voice = &mut reference_runtime.voice;
         #[cfg(feature = "r2-trt-native")]
         let native_trt_gpt = if native_trt_enabled {
             check(cancel)?;
             let _trace = LoadTrace::begin("native_tensorrt_gpt_load");
-            let runner = match &mut voice {
+            let runner = match voice {
                 VoiceSource::Pack => NativeTrtGpt::load(dir)?,
                 #[cfg(feature = "raw-checkpoint")]
                 VoiceSource::Checkpoint(graphs) => NativeTrtGpt::checkpoint(graphs, cancel)?,
@@ -1646,9 +1755,10 @@ impl NativeTts {
             full_trt,
             reference,
             mixed_acoustics: None,
+            acoustic_override: None,
             selected_reference: "default".into(),
             alternate_references,
-            reference_sessions,
+            reference_runtime: references.online.then(|| Box::new(reference_runtime)),
             streaming: config.streaming,
             #[cfg(feature = "r0-profiling")]
             ort_profiling: std::env::var_os("ALICE_NATIVE_TTS_ORT_PROFILE_DIR").is_some(),
@@ -1668,7 +1778,7 @@ impl NativeTts {
     }
 
     pub(crate) fn accepts_reference_wav(&self) -> bool {
-        self.reference_sessions.is_some()
+        self.reference_runtime.is_some()
     }
 
     pub(crate) fn add_reference_wav(
@@ -1687,29 +1797,31 @@ impl NativeTts {
                 "at most eight additional reference profiles are supported",
             ));
         }
-        let sessions = self
-            .reference_sessions
+        let runtime = self
+            .reference_runtime
             .as_mut()
             .ok_or_else(|| invalid("this model does not accept WAV references"))?;
-        check(cancel)?;
-        let audio = audio::reference_bytes(wav)?;
-        self.frontend.set_language(Some(language));
-        let prepared = sessions.prepare(&mut self.frontend, audio, text, cancel);
-        self.frontend.set_language(None);
-        self.alternate_references.insert(id.to_owned(), prepared?);
+        let prepared = runtime.prepare(&mut self.frontend, wav, text, Some(language), cancel)?;
+        self.alternate_references.insert(id.to_owned(), prepared);
         Ok(())
     }
 
     pub(crate) fn remove_reference(&mut self, id: &str) -> Result<()> {
-        self.select_reference("default", 1.0)?;
+        self.select_reference("default", 1.0, None)?;
         self.alternate_references
             .remove(id)
             .ok_or_else(|| invalid("unknown reference profile"))?;
         Ok(())
     }
 
-    pub(crate) fn select_reference(&mut self, id: &str, intensity: f32) -> Result<()> {
+    pub(crate) fn select_reference(
+        &mut self,
+        id: &str,
+        intensity: f32,
+        acoustic_profile: Option<&str>,
+    ) -> Result<()> {
         self.mixed_acoustics = None;
+        self.acoustic_override = None;
         let id = if intensity == 0.0 { "default" } else { id };
         if id != self.selected_reference {
             let next = self
@@ -1720,15 +1832,36 @@ impl NativeTts {
             let previous_id = std::mem::replace(&mut self.selected_reference, id.to_owned());
             self.alternate_references.insert(previous_id, previous);
         }
-        if id != "default" && intensity < 1.0 {
-            let neutral = &self.alternate_references["default"].acoustics;
+        let acoustic_id = acoustic_profile.filter(|_| intensity != 0.0).unwrap_or(id);
+        if acoustic_id != id {
+            if !self.alternate_references.contains_key(acoustic_id) {
+                return Err(invalid(format!(
+                    "unknown acoustic reference profile {acoustic_id}"
+                )));
+            }
+            self.acoustic_override = Some(acoustic_id.to_owned());
+        }
+        if acoustic_id != "default" && intensity < 1.0 {
+            let neutral = if id == "default" {
+                &self.reference.acoustics
+            } else {
+                &self.alternate_references["default"].acoustics
+            };
             self.mixed_acoustics = Some(AcousticReference::blend(
                 neutral,
-                &self.reference.acoustics,
+                self.selected_acoustics(),
                 intensity,
             )?);
         }
         Ok(())
+    }
+
+    fn selected_acoustics(&self) -> &AcousticReference {
+        self.acoustic_override
+            .as_ref()
+            .map_or(&self.reference.acoustics, |id| {
+                &self.alternate_references[id].acoustics
+            })
     }
 
     /// Explicitly closes the opt-in ORT profiles and returns their file paths.
@@ -2210,10 +2343,13 @@ impl NativeTts {
         }
         let mut bounded_preview_state: Option<BoundedPreviewState> = None;
         let cuda_vits_active = self.cuda_vits_active();
-        let acoustics = self
-            .mixed_acoustics
-            .as_ref()
-            .unwrap_or(&self.reference.acoustics);
+        let acoustics = self.mixed_acoustics.as_ref().unwrap_or_else(|| {
+            self.acoustic_override
+                .as_ref()
+                .map_or(&self.reference.acoustics, |id| {
+                    &self.alternate_references[id].acoustics
+                })
+        });
         let mut vocoder_ms = 0.0;
         let mut delivery_ms = 0.0;
         let mut first_audio_tokens = 0;

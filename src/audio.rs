@@ -1,16 +1,21 @@
 use crate::{invalid, Result};
 use std::{
+    fs::File,
     io::{Cursor, Read},
     path::Path,
 };
 
 pub(crate) const MAX_REFERENCE_WAV_BYTES: usize = 8 * 1024 * 1024;
 
-pub(crate) fn reference(path: &Path) -> Result<(Vec<f32>, Vec<f32>)> {
-    if std::fs::metadata(path)?.len() > MAX_REFERENCE_WAV_BYTES as u64 {
+pub(crate) fn reference_file_bytes(path: &Path) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(MAX_REFERENCE_WAV_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_REFERENCE_WAV_BYTES {
         return Err(invalid("reference WAV is too large"));
     }
-    reference_reader(hound::WavReader::open(path)?)
+    Ok(bytes)
 }
 
 pub(crate) fn reference_bytes(bytes: &[u8]) -> Result<(Vec<f32>, Vec<f32>)> {

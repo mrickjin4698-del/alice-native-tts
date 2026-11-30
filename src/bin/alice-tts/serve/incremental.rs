@@ -1,6 +1,6 @@
 use super::{
     close_session, finish_close, pcm_bytes, read_request, send, send_json, ApiError, Expression,
-    Fragment, Input, Output, ServerState, MAX_REQUEST_BYTES, SOCKET_TIMEOUT,
+    Fragment, Input, Output, Segment, ServerState, MAX_REQUEST_BYTES, SOCKET_TIMEOUT,
 };
 use axum::extract::{
     ws::{Message, WebSocket, WebSocketUpgrade},
@@ -45,6 +45,7 @@ enum Command {
     },
     Append {
         text: String,
+        expression: Option<Expression>,
     },
     Flush,
     Finish,
@@ -52,7 +53,10 @@ enum Command {
 }
 
 #[derive(Default)]
-struct Pending(String);
+struct Pending {
+    text: String,
+    expression: Option<Expression>,
+}
 
 fn terminal_punctuation(ch: char) -> bool {
     matches!(ch, '.' | '?' | '!' | '。' | '？' | '！' | '\n')
@@ -62,17 +66,26 @@ impl Pending {
     fn push(
         &mut self,
         text: &str,
+        expression: Option<Expression>,
         limit: usize,
         boundary: Boundary,
     ) -> Result<Vec<Fragment>, ApiError> {
         if matches!(boundary, Boundary::Manual)
-            && self.0.chars().count() + text.chars().count() > manual_buffer_limit(limit)
+            && self.text.chars().count() + text.chars().count() > manual_buffer_limit(limit)
         {
             return Err(ApiError::invalid(
                 "pending text exceeds the manual session limit",
             ));
         }
-        self.0.push_str(text);
+        if let Some(expression) = expression {
+            if !self.text.trim().is_empty() {
+                return Err(ApiError::invalid(
+                    "finish or flush the pending clause before changing its expression",
+                ));
+            }
+            self.expression = Some(expression);
+        }
+        self.text.push_str(text);
         Ok(match boundary {
             Boundary::Clause => self.drain(limit, false, boundary),
             Boundary::Manual => Vec::new(),
@@ -82,8 +95,8 @@ impl Pending {
     fn drain(&mut self, limit: usize, flush: bool, boundary: Boundary) -> Vec<Fragment> {
         let mut fragments = Vec::new();
         let mut start = 0;
-        while start < self.0.len() {
-            let rest = &self.0[start..];
+        while start < self.text.len() {
+            let rest = &self.text[start..];
             let mut chars = rest.char_indices().peekable();
             let mut last_space = None;
             let mut previous = None;
@@ -132,11 +145,17 @@ impl Pending {
             };
             let text = rest[..end].trim();
             if !text.is_empty() {
-                fragments.push(Fragment::Text(text.to_owned()));
+                fragments.push(Fragment::Text(Segment {
+                    text: text.to_owned(),
+                    expression: self.expression.clone(),
+                }));
             }
             start += end;
         }
-        self.0.drain(..start);
+        self.text.drain(..start);
+        if self.text.trim().is_empty() {
+            self.expression = None;
+        }
         fragments
     }
 }
@@ -224,8 +243,9 @@ async fn session(socket: &mut WebSocket, state: &ServerState) -> Result<Option<V
                         }
                         let open = sender.as_ref().ok_or_else(|| ApiError::invalid("text input already finished"))?;
                         match command {
-                            Command::Append { text } => {
-                                queue(open, pending.push(&text, limit, boundary)?)?;
+                            Command::Append { text, expression } => {
+                                synthesis.active.validate_expression(expression.as_ref())?;
+                                queue(open, pending.push(&text, expression, limit, boundary)?)?;
                             }
                             Command::Flush => {
                                 let mut items = pending.drain(limit, true, boundary);
@@ -278,38 +298,72 @@ mod tests {
         parts
             .into_iter()
             .map(|item| match item {
-                Fragment::Text(text) => text,
+                Fragment::Text(segment) => segment.text,
                 Fragment::Flush => panic!("unexpected flush marker"),
             })
             .collect()
     }
 
     #[test]
+    fn keeps_a_reference_override_until_its_pending_clause_is_drained() {
+        let mut pending = Pending::default();
+        let calm = || Expression {
+            profile: Some("calm".into()),
+            ..Expression::default()
+        };
+        assert!(pending
+            .push("Please", Some(calm()), 50, Boundary::Clause)
+            .unwrap()
+            .is_empty());
+        assert!(pending
+            .push(" wait.", Some(calm()), 50, Boundary::Clause)
+            .is_err());
+        let mut parts = pending.push(" wait.", None, 50, Boundary::Clause).unwrap();
+        let Some(Fragment::Text(part)) = parts.pop() else {
+            panic!("expected one clause");
+        };
+        assert_eq!(part.text, "Please wait.");
+        assert_eq!(part.expression.unwrap().profile.as_deref(), Some("calm"));
+        let mut parts = pending.push("Ready.", None, 50, Boundary::Clause).unwrap();
+        let Some(Fragment::Text(part)) = parts.pop() else {
+            panic!("expected one clause");
+        };
+        assert!(part.expression.is_none());
+    }
+
+    #[test]
     fn incrementally_splits_complete_clauses_and_flushes_tail() {
-        let mut pending = Pending("你好".into());
+        let mut pending = Pending {
+            text: "你好".into(),
+            ..Pending::default()
+        };
         assert!(pending.drain(50, false, Boundary::Clause).is_empty());
-        pending.0.push_str("？！今天是 3.14 吗？ Ready");
+        pending.text.push_str("？！今天是 3.14 吗？ Ready");
         assert_eq!(
             text(pending.drain(50, false, Boundary::Clause)),
             ["你好？！", "今天是 3.14 吗？"]
         );
         assert_eq!(text(pending.drain(50, true, Boundary::Clause)), ["Ready"]);
-        assert!(pending.0.is_empty());
+        assert!(pending.text.is_empty());
     }
 
     #[test]
     fn buffers_manual_clauses_and_decimal_points_at_append_boundaries() {
         let mut pending = Pending::default();
         assert!(pending
-            .push("Testing 3.", 50, Boundary::Clause)
+            .push("Testing 3.", None, 50, Boundary::Clause)
             .unwrap()
             .is_empty());
         assert_eq!(
-            text(pending.push("14 is fine.", 50, Boundary::Clause).unwrap()),
+            text(
+                pending
+                    .push("14 is fine.", None, 50, Boundary::Clause)
+                    .unwrap()
+            ),
             ["Testing 3.14 is fine."]
         );
         assert!(pending
-            .push("Hello! Then continue.", 50, Boundary::Manual)
+            .push("Hello! Then continue.", None, 50, Boundary::Manual)
             .unwrap()
             .is_empty());
         assert_eq!(
@@ -320,7 +374,10 @@ mod tests {
 
     #[test]
     fn bounds_punctuation_free_text_without_splitting_utf8() {
-        let mut pending = Pending("一二三四五六七".into());
+        let mut pending = Pending {
+            text: "一二三四五六七".into(),
+            ..Pending::default()
+        };
         assert_eq!(
             text(pending.drain(3, false, Boundary::Clause)),
             ["一二三", "四五六"]

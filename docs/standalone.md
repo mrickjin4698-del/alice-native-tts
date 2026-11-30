@@ -405,7 +405,7 @@ alice-tts worker ./drama3.json --device cuda
 
 ## JSONL 协议
 
-在 stdin 发送 UTF-8 JSON，每行一个对象。stdout 只输出 JSONL，运行日志走 stderr。模型加载成功且可选预热完成后，程序发送 `ready`。`ready` 包含 `protocol_version`、`device`、`pcm_format`、`channels` 和 `model`。
+在 stdin 发送 UTF-8 JSON，每行一个对象。stdout 只输出 JSONL，运行日志走 stderr。模型加载成功且可选预热完成后，程序发送 `ready`。`ready` 包含 `protocol_version`、`device`、`pcm_format`、`channels`、`model` 和当前声音的 `delivery` 能力。
 
 ```jsonl
 {"op":"synthesize","request_id":"one","text":"你好，今天测试本地合成。","language":"auto"}
@@ -413,13 +413,28 @@ alice-tts worker ./drama3.json --device cuda
 {"op":"shutdown"}
 ```
 
-- `synthesize` 接受一个非空 `request_id` 和 `text`。本地 Python 后端接受可选 `language`，原生模型按文本自动识别语言。
+- `synthesize` 接受非空 `request_id` 和 `text`，以及可选的 `language`。`delivery` 与 `expression` 可二选一。表达对象可传入 `{"profile":"gentle"}`，也可以使用 `{"auto":true,"emotion":"calm"}` 按当前声音的参考标签逐句选择。[参考库与缓存配置](runtime-api.md#automatic-reference-selection)
 - `audio` 包含 `request_id`、`sample_rate` 和 `pcm`。`pcm` 是 Base64 编码的单声道小端 PCM16 样本。
 - 每个已接受的请求以一个 `done`、`cancelled` 或 `error` 结束。`done.samples` 为总样本数。繁忙时新请求收到 `rejected`。
 - `cancel` 针对当前 `request_id`。GPT-SoVITS checkpoint 和 Irodori 结束 Python 子进程，并在下一次合成时重新加载模型。Drama 3 关闭当前音频流并保留 audio.cpp 会话。原生 ONNX 模式在推理边界响应取消。
 - stdin 到达 EOF 时，程序会处理完已接收的请求。`shutdown` 取消仍在进行的请求。
 
 Rust 调用方使用 `alice_native_tts::session::{Model, Session, SessionOptions}`。读取 `Session::info()` 获取采样率，再由 `Session::synthesize()` 接收 `&[i16]`。回调里的样本属于当前调用。
+
+### 按句指定说法
+
+匹配语气、语速和风格标签时，发送 `delivery`。例如配置了英语 `calm-slow` 参考，标签分别为 `calm`、`slightly_slow` 和 `reassuring`，就可以这样请求。
+
+```jsonl
+{"op":"synthesize","request_id":"guide","text":"Take your time. I can wait.","language":"en","delivery":{"emotion":"calm","pace":"slightly_slow","style":"reassuring","intensity":0.35}}
+```
+
+- `ready.delivery.mode` 为 `reference_conditioning` 的声音提供备选参考。`controls`、`profiles` 和 `intensity_range` 列出实际可用项。`mode: "unsupported"` 表示当前会话没有可供调节的备选参考。
+- 标签同时匹配，使用当前语种和 R3 的参考质量规则。`reference` 可显式指定已配置的 ID。如果同时提供标签，该参考必须符合全部标签。显式指定参考可跨语言。
+- `intensity` 默认 `1`，表示使用选定参考。`0` 使用默认参考。介于 0 和 1 时使用选定参考的语义提示并混合默认与选定的声学条件。中间强度需要一个备选参考。`pace` 是参考标签，表达变化取决于当前模型与参考素材。
+- 有效请求在 `done.applied_delivery` 返回实际参考与强度。无匹配标签、条件冲突或当前模型缺少相应能力时，`error.code` 为 `unsupported_delivery`，该请求不发送音频。省略 `delivery` 时沿用原协议和合成入口。已有 `expression` 请求继续按它原有的参考选择规则执行。
+
+Rust 调用方可以先读取 `Session::delivery_capabilities()`，再用 `Session::synthesize_with_delivery()` 获取样本数和实际生效的 `AppliedDelivery`。参考条件在模型推理时应用。[R1、R2 实测](speech-runtime-r1-r2.md)
 
 ## 实机验收
 

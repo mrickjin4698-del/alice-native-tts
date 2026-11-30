@@ -1,7 +1,7 @@
 use super::{invalid, ApiError, Selection, ServerState, Work};
 use alice_native_tts::session::{
-    valid_reference_id, Session, SessionError, SessionResult, MAX_REFERENCE_PROFILES,
-    MAX_REFERENCE_WAV_BYTES,
+    valid_reference_id, ReferenceTags, Session, SessionError, SessionResult,
+    MAX_REFERENCE_PROFILES, MAX_REFERENCE_WAV_BYTES,
 };
 use axum::extract::{rejection::JsonRejection, Path, State};
 use axum::http::StatusCode;
@@ -24,6 +24,8 @@ pub(super) struct Reference {
     id: String,
     language: String,
     text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tags: Option<ReferenceTags>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -33,6 +35,8 @@ pub(super) struct Record {
     #[serde(default = "automatic_language")]
     language: String,
     text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tags: Option<ReferenceTags>,
     wav_base64: String,
 }
 
@@ -42,6 +46,7 @@ impl Record {
             id: self.id.clone(),
             language: self.language.clone(),
             text: self.text.clone(),
+            tags: self.tags.clone(),
         }
     }
 
@@ -54,7 +59,14 @@ impl Record {
         let wav = STANDARD
             .decode(&self.wav_base64)
             .map_err(|_| invalid("wav_base64 is not valid base64"))?;
-        session.add_reference_wav(&self.id, &wav, &self.text, &self.language, cancelled)
+        session.add_tagged_reference_wav(
+            &self.id,
+            &wav,
+            &self.text,
+            &self.language,
+            self.tags.clone(),
+            cancelled,
+        )
     }
 }
 
@@ -278,6 +290,7 @@ mod tests {
             id: "Voice".into(),
             language: "en".into(),
             text: "First".into(),
+            tags: None,
             wav_base64: "".into(),
         };
         Store::save(dir.path(), &record).unwrap();
