@@ -366,6 +366,30 @@ fn open_graph(
             provider =
                 provider.with_conv_algorithm_search(ort::ep::cuda::ConvAlgorithmSearch::Default);
         }
+        if matches!(
+            name,
+            "target_features" | "dit_condition" | "dit_step" | "vocoder"
+        ) {
+            if let Some(value) = std::env::var_os("ALICE_NATIVE_TTS_DIFFUSION_CUDA_CONV") {
+                let search = match value.to_str() {
+                    Some("exhaustive") => Some(ort::ep::cuda::ConvAlgorithmSearch::Exhaustive),
+                    Some("heuristic") => Some(ort::ep::cuda::ConvAlgorithmSearch::Heuristic),
+                    Some("default") => Some(ort::ep::cuda::ConvAlgorithmSearch::Default),
+                    Some("target_default") => (name == "target_features")
+                        .then_some(ort::ep::cuda::ConvAlgorithmSearch::Default),
+                    Some("vocoder_default") => (name == "vocoder")
+                        .then_some(ort::ep::cuda::ConvAlgorithmSearch::Default),
+                    Some("decode_default") => matches!(name, "target_features" | "vocoder")
+                        .then_some(ort::ep::cuda::ConvAlgorithmSearch::Default),
+                    _ => return Err(invalid(
+                        "ALICE_NATIVE_TTS_DIFFUSION_CUDA_CONV must be exhaustive, heuristic, default, target_default, vocoder_default, or decode_default",
+                    )),
+                };
+                if let Some(search) = search {
+                    provider = provider.with_conv_algorithm_search(search);
+                }
+            }
+        }
         if enable_gpt_step_cuda_graph {
             provider = provider.with_cuda_graph(true);
         }
@@ -589,6 +613,10 @@ fn profile_prefix(name: &str) -> Result<Option<PathBuf>> {
             | "gpt_step"
             | "gpt_step_init_v2"
             | "sovits"
+            | "target_features"
+            | "dit_condition"
+            | "dit_step"
+            | "vocoder"
             | "sovits_stream"
     ) {
         return Ok(None);

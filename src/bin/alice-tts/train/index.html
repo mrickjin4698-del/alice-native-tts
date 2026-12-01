@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>语音训练台 · Alice Native TTS</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="container mast-inner">
+      <div class="brand" lang="en"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>Alice <span>Native TTS</span></div>
+      <div class="mast-actions"><span class="local">本机工作区</span><a href="#monitor">查看任务 <span aria-hidden="true">↘</span></a></div>
+    </div>
+  </header>
+  <main class="container">
+    <header class="hero">
+      <div class="hero-copy">
+        <h1>语音训练台</h1>
+        <p>用自己的录音，准备数据并微调 GPT-SoVITS 音色。</p>
+      </div>
+      <div class="signal" aria-hidden="true">
+        <div class="signal-grid"></div>
+        <div class="signal-wave"></div>
+        <div class="signal-window"></div>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <div class="workflow">
+        <div class="step-tabs" role="tablist" aria-label="训练流程">
+          <button type="button" id="tab-slice" role="tab" aria-selected="true" aria-controls="panel-slice"><span class="step-no" aria-hidden="true">01</span>音频切片</button>
+          <button type="button" id="tab-prepare" role="tab" aria-selected="false" aria-controls="panel-prepare" tabindex="-1"><span class="step-no" aria-hidden="true">02</span>数据准备</button>
+          <button type="button" id="tab-train" role="tab" aria-selected="false" aria-controls="panel-train" tabindex="-1"><span class="step-no" aria-hidden="true">03</span>模型训练</button>
+        </div>
+
+        <section id="panel-slice" class="panel editor" role="tabpanel" aria-labelledby="tab-slice">
+          <header class="panel-heading">
+            <h2>切分源录音</h2>
+            <p>按静音间隔切分长录音，生成可以逐段试听、标注的 WAV。</p>
+          </header>
+          <form id="slice">
+            <label>源音频路径<input name="source" class="path-input" placeholder="D:\recordings" aria-describedby="source-hint" required></label>
+            <p class="hint field-hint" id="source-hint">填写本机音频文件或文件夹的绝对路径。</p>
+            <fieldset>
+              <legend>切片参数</legend>
+              <div class="fields three">
+                <label>静音阈值<span class="unit-input"><input name="threshold" type="number" value="-34" min="-65" max="-15" aria-label="静音阈值（dB）" required><span aria-hidden="true">dB</span></span></label>
+                <label>目标最短片段<span class="unit-input"><input name="min_length" type="number" value="4000" min="1000" max="15000" aria-label="目标最短片段（ms）" required><span aria-hidden="true">ms</span></span></label>
+                <label>标注语言<select name="language"><option value="ZH">普通话</option><option value="EN">英语</option><option value="JA">日语</option><option value="KO">韩语</option><option value="YUE">粤语</option></select></label>
+              </div>
+            </fieldset>
+            <div class="form-actions">
+              <button type="submit" class="primary">开始切片 <span aria-hidden="true">→</span></button>
+              <button id="skip-slice" type="button" class="text-button">已有 WAV，直接准备数据 <span aria-hidden="true">↗</span></button>
+            </div>
+          </form>
+        </section>
+
+        <section id="panel-prepare" class="panel editor" role="tabpanel" aria-labelledby="tab-prepare" hidden>
+          <header class="panel-heading"><h2>准备训练数据</h2><p>校对每段录音的转写，再为所选模型提取训练特征。</p></header>
+          <form id="prepare">
+            <label>WAV 目录<input name="audio_dir" id="audio-dir" class="path-input" placeholder="D:\recordings\clips" required></label>
+            <div id="preview" class="preview" hidden>
+              <label>试听切片<select id="clip"></select></label>
+              <audio id="clip-audio" controls preload="none" aria-label="切片试听"></audio>
+            </div>
+            <fieldset>
+              <legend>转写与标注</legend>
+              <div class="label-actions">
+                <label>转写语言<select id="asr-language"><option value="AUTO">自动识别</option><option value="ZH">普通话</option><option value="EN">英语</option><option value="JA">日语</option><option value="KO">韩语</option><option value="YUE">粤语</option></select></label>
+                <button id="transcribe" type="button" class="secondary">生成转写</button>
+                <label class="file-button secondary" for="label-file">导入 .list</label>
+                <input id="label-file" class="visually-hidden" type="file" accept=".list,.txt,text/plain">
+              </div>
+              <label for="labels">转写标注</label>
+              <textarea id="labels" name="labels" rows="5" spellcheck="false" placeholder="clip-000001.wav|alice|ZH|你好，欢迎试听。" aria-describedby="label-hint" required></textarea>
+              <p class="hint" id="label-hint">每行一段，格式为「文件名|说话人|语言|转写文本」。语言可填 ZH、EN、JA、KO 或 YUE。</p>
+            </fieldset>
+            <div class="fields two">
+              <label>模型<select name="family"><option value="v2Pro">v2Pro</option><option value="v2ProPlus">v2ProPlus</option></select></label>
+              <label>GPU 编号<input name="gpu" type="number" value="0" min="0" max="255" required></label>
+            </div>
+            <div class="form-actions"><button type="submit" class="primary">准备训练数据 <span aria-hidden="true">→</span></button></div>
+          </form>
+        </section>
+
+        <section id="panel-train" class="panel editor" role="tabpanel" aria-labelledby="tab-train" hidden>
+          <header class="panel-heading"><h2>配置模型训练</h2><p>选择已准备的数据集，分别设置 SoVITS 和 GPT 的训练参数。</p></header>
+          <form id="train">
+            <label>训练数据<select id="dataset" name="dataset_id" aria-describedby="dataset-hint" required><option value="">选择已准备的数据</option></select></label>
+            <p id="dataset-hint" class="hint field-hint">请选择已准备的数据集。</p>
+            <div class="fields three">
+              <label>模型名称<input name="name" value="alice-voice" maxlength="48" pattern="[A-Za-z0-9][A-Za-z0-9_\x2D]*" required></label>
+              <label>训练阶段<select name="stages"><option value="both">SoVITS 和 GPT</option><option value="sovits">SoVITS</option><option value="gpt">GPT</option></select></label>
+              <label>训练精度<select name="precision"><option value="mixed">混合 FP16</option><option value="fp32">FP32</option></select></label>
+            </div>
+            <div class="training-stages">
+              <fieldset><legend>SoVITS</legend><div class="fields two">
+                <label>训练轮数<input name="sovits_epochs" type="number" value="8" min="1" max="300" required></label>
+                <label>批大小<input name="sovits_batch" type="number" value="4" min="1" max="64" required></label>
+              </div></fieldset>
+              <fieldset><legend>GPT</legend><div class="fields two">
+                <label>训练轮数<input name="gpt_epochs" type="number" value="8" min="1" max="300" required></label>
+                <label>批大小<input name="gpt_batch" type="number" value="4" min="1" max="64" required></label>
+              </div></fieldset>
+            </div>
+            <div class="fields three">
+              <label>每隔几轮保存<input name="save_interval" type="number" value="1" min="1" max="300" required></label>
+              <label>GPU 编号<input name="gpu" type="number" value="0" min="0" max="255" required></label>
+              <label class="checkbox"><input name="dpo" type="checkbox"> 启用 GPT DPO</label>
+            </div>
+            <div class="form-actions"><button type="submit" id="start-train" class="primary" disabled>开始训练 <span aria-hidden="true">→</span></button></div>
+          </form>
+        </section>
+      </div>
+
+      <aside id="monitor" class="panel monitor" aria-labelledby="jobs-title" tabindex="-1">
+        <div class="monitor-heading"><h2 id="jobs-title">任务监视器</h2><span id="state" class="state" data-status="connecting" role="status">连接中</span></div>
+        <dl class="counts" title="统计最近 50 条任务记录">
+          <div><dt>最近任务</dt><dd id="jobs-count">—</dd></div>
+          <div><dt>可选数据集</dt><dd id="datasets-count">—</dd></div>
+        </dl>
+        <p id="error" role="alert" hidden></p>
+        <label>任务记录<select id="history"><option value="">正在读取任务…</option></select></label>
+        <div id="job-empty" class="empty" hidden><span class="empty-icon" aria-hidden="true">≡</span><p>暂无任务记录</p><small>开始切片、准备数据或训练后，可在这里查看进度与日志。</small></div>
+        <div id="job" hidden>
+          <div class="job-heading"><h3 id="job-name"></h3><span id="job-status" class="badge"></span></div>
+          <p id="progress"></p>
+          <button id="cancel" type="button" class="stop" hidden>停止任务</button>
+          <p id="failure" class="failure" hidden></p>
+          <div id="artifacts" hidden></div>
+          <button id="use-result" type="button" class="secondary" hidden>载入结果</button>
+          <details class="log" open><summary>任务日志</summary><pre id="log" aria-label="任务日志" tabindex="0"></pre></details>
+        </div>
+      </aside>
+    </div>
+  </main>
+</body>
+</html>

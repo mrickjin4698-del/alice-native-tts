@@ -11,6 +11,9 @@ mod pack;
 #[cfg(feature = "server")]
 #[path = "alice-tts/serve.rs"]
 mod serve;
+#[cfg(feature = "server")]
+#[path = "alice-tts/train.rs"]
+mod train;
 
 use alice_native_tts::session::{
     Device, Model, Session, SessionError, SessionOptions, SessionResult,
@@ -35,6 +38,8 @@ fn print_usage() {
     println!("alice-tts serve MODEL | --catalog FILE [--bind ADDRESS] [--warmup-text TEXT] [--reference-store DIR] [RUNTIME OPTIONS]");
     #[cfg(feature = "pack-tools")]
     println!("alice-tts pack --help");
+    #[cfg(feature = "server")]
+    println!("alice-tts train-ui --help");
     print!(
         "
 MODEL is a native ONNX pack directory or a model manifest JSON file.
@@ -140,6 +145,12 @@ fn run() -> SessionResult<()> {
             return Ok(());
         }
         Some("fx") => return fx::run(args),
+        #[cfg(feature = "server")]
+        Some("train-ui") => return train::run(args),
+        #[cfg(not(feature = "server"))]
+        Some("train-ui") => {
+            return Err(invalid("train-ui requires a build with --features server"))
+        }
         #[cfg(feature = "pack-tools")]
         Some("pack") => return pack::run(args),
         #[cfg(not(feature = "pack-tools"))]

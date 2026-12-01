@@ -14,6 +14,10 @@ The native v2Pro and v2ProPlus paths read original GPT-SoVITS `.ckpt` and `.pth`
 
 Applications can use HTTP, incremental WebSocket, a persistent JSONL subprocess, or Rust PCM callbacks. Tagged reference selection, reference feature caching, and per-utterance delivery controls are available for supported voices. [Runtime API](docs/runtime-api.md) · [Speech direction](docs/speech-runtime-r1-r2.md#r2-表达控制) · [Reference library](docs/reference-intelligence.md)
 
+Local voice training from source includes audio slicing, offline transcription, dataset preparation, and v2Pro/v2ProPlus fine-tuning. [Local training guide](docs/local-training.md)
+
+The optional Kokoro backend adds on-device Chinese and English CPU synthesis with preset voices. [Kokoro setup](docs/kokoro.md)
+
 ## Quick start
 
 ### Install
@@ -147,6 +151,8 @@ with Client("http://127.0.0.1:8090") as client:
 </details>
 
 ## Benchmarks
+
+V5 Turbo ORT CUDA now has an opt-in convolution preset. In a 30-pair retest, first PCM improved from 898 to 595 ms and full synthesis from 1,899 to 1,449 ms at P50. Kokoro FP32 on CPU improved from 763 to 330 ms at P50 with thread tuning. [V5 convolution audit](docs/performance-v5-cuda-convolution.md) · [Kokoro CPU benchmark](docs/kokoro.md#性能实测)
 
 ### Current warmed JSONL baseline
 

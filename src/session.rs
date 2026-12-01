@@ -5,6 +5,8 @@ mod delivery;
 mod diffusion;
 mod drama3;
 mod irodori;
+#[cfg(feature = "kokoro")]
+mod kokoro;
 pub(crate) mod phonemizer;
 mod python_worker;
 mod reference;
@@ -70,6 +72,8 @@ pub enum ModelFamily {
     V5Dev,
     #[serde(rename = "irodori")]
     Irodori,
+    #[serde(rename = "kokoro")]
+    Kokoro,
     #[serde(rename = "drama3")]
     Drama3,
 }
@@ -84,6 +88,7 @@ pub enum Runtime {
     IrodoriTts,
     IrodoriTensorRt,
     AudioCpp,
+    Kokoro,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -114,7 +119,8 @@ impl ModelInfo {
             Runtime::GptSovitsCheckpoint
             | Runtime::IrodoriTts
             | Runtime::IrodoriTensorRt
-            | Runtime::AudioCpp => false,
+            | Runtime::AudioCpp
+            | Runtime::Kokoro => false,
         };
         (native && matches!(self.family, ModelFamily::V2Pro | ModelFamily::V2ProPlus))
             .then_some(NativeTts::MAX_TEXT_CHARS)
@@ -243,6 +249,8 @@ enum ModelSource {
     Checkpoint(Box<CheckpointManifest>),
     Irodori(Box<irodori::Manifest>),
     Drama3(Box<drama3::Manifest>),
+    #[cfg(feature = "kokoro")]
+    Kokoro(Box<kokoro::Manifest>),
 }
 
 /// A validated native pack directory or a schema-versioned model manifest.
@@ -309,6 +317,18 @@ impl Model {
                 info: manifest.info(),
                 source: ModelSource::Drama3(Box::new(manifest)),
             });
+        }
+        if header.family == ModelFamily::Kokoro {
+            #[cfg(feature = "kokoro")]
+            {
+                let manifest = kokoro::Manifest::open(parent, &source)?;
+                return Ok(Self {
+                    info: manifest.info(),
+                    source: ModelSource::Kokoro(Box::new(manifest)),
+                });
+            }
+            #[cfg(not(feature = "kokoro"))]
+            return Err(invalid("Kokoro requires a build with --features kokoro"));
         }
         let mut manifest: CheckpointManifest = serde_json::from_slice(&source)?;
         if manifest.schema_version != 1 {
@@ -421,6 +441,8 @@ enum Engine {
     Diffusion(Box<diffusion::Session>),
     Python(Box<python_worker::Session>),
     Drama3(Box<drama3::Session>),
+    #[cfg(feature = "kokoro")]
+    Kokoro(Box<kokoro::Session>),
 }
 
 fn native_backend(device: Device) -> SessionResult<Backend> {
@@ -438,6 +460,8 @@ impl Engine {
             Self::Native(native) => Some(native.frontend()),
             Self::Diffusion(diffusion) => Some(diffusion.frontend()),
             Self::Python(_) | Self::Drama3(_) => None,
+            #[cfg(feature = "kokoro")]
+            Self::Kokoro(_) => None,
         }
     }
 }
@@ -602,6 +626,10 @@ impl Session {
             }
             ModelSource::Drama3(manifest) => {
                 Engine::Drama3(Box::new(manifest.load(options, cancelled)?))
+            }
+            #[cfg(feature = "kokoro")]
+            ModelSource::Kokoro(manifest) => {
+                Engine::Kokoro(Box::new(manifest.load(options, cancelled)?))
             }
         };
         if multilingual {
@@ -904,6 +932,8 @@ impl Session {
                 .map(|_| ()),
             Engine::Native(native) => native.synthesize(text, &stop).map(|audio| forward(&audio)),
             Engine::Diffusion(session) => session.synthesize(text, reference, &stop, forward),
+            #[cfg(feature = "kokoro")]
+            Engine::Kokoro(session) => session.synthesize(text, &stop, forward),
             Engine::Python(_) | Engine::Drama3(_) => unreachable!("PCM synthesis returns above"),
         };
         if let Some(error) = error {

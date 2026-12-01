@@ -14,6 +14,10 @@ Alice Native TTS 提供 Rust 语音推理库和独立的 `alice-tts` 命令行�
 
 应用可以通过 HTTP、增量 WebSocket、常驻 JSONL 子进程或 Rust PCM 回调接入。支持的音色还可以使用参考标签、参考特征缓存和逐句表达控制。[运行时 API](docs/runtime-api.md) · [逐句表达](docs/speech-runtime-r1-r2.md#r2-表达控制) · [参考库](docs/reference-intelligence.md)
 
+源码构建还可打开本地训练页，完成音频切片、离线转写、数据准备和 v2Pro/v2ProPlus 微调。[本地训练指南](docs/local-training.md)
+
+可选 Kokoro 后端提供普通话、英语和中英混读的本地 CPU 合成。[Kokoro 配置](docs/kokoro.md)
+
 ## 快速开始
 
 ### 安装
@@ -147,6 +151,8 @@ with Client("http://127.0.0.1:8090") as client:
 </details>
 
 ## 性能实测
+
+V5 Turbo 的 ORT CUDA 新增可选卷积配置。30 次交替复测的首包 P50 从 898 ms 降至 595 ms，整段 P50 从 1,899 ms 降至 1,449 ms。Kokoro CPU 的 FP32 线程调优将整段 P50 从 763 ms 降至 330 ms。[V5 卷积审计](docs/performance-v5-cuda-convolution.md) · [Kokoro CPU 实测](docs/kokoro.md#性能实测)
 
 ### 当前 JSONL 热测
 
