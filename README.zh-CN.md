@@ -4,7 +4,7 @@
 
 **供命令行和应用集成的本地语音合成引擎**
 
-[下载](https://github.com/mrickjin4698-del/alice-native-tts/releases/tag/v0.1.0) · [快速开始](#快速开始) · [应用集成](#应用集成) · [性能实测](#性能实测) · [其它项目](#其它项目) · [English](README.md)
+[下载](https://github.com/mrickjin4698-del/alice-native-tts/releases/tag/v0.1.0) · [快速开始](#快速开始) · [本地训练](#本地音色训练) · [应用集成](#应用集成) · [性能实测](#性能实测) · [其它项目](#其它项目) · [English](README.md)
 
 </div>
 
@@ -24,7 +24,7 @@ Alice Native TTS 提供 Rust 语音推理库和独立的 `alice-tts` 命令行�
 
 **Windows x64** · [CPU ZIP](https://github.com/mrickjin4698-del/alice-native-tts/releases/download/v0.1.0/alice-tts-v0.1.0-windows-x64-cpu.zip) · [CUDA 13 ZIP](https://github.com/mrickjin4698-del/alice-native-tts/releases/download/v0.1.0/alice-tts-v0.1.0-windows-x64-cuda13.zip) · [SHA256SUMS.txt](https://github.com/mrickjin4698-del/alice-native-tts/releases/download/v0.1.0/SHA256SUMS.txt)
 
-v0.1.0 提供当时的 v2Pro 直读、命令行管道、JSONL 和服务功能。解压后在 PowerShell 设置 `$Alice = './alice-tts.exe'`。运行需要 x64 VC++ 运行时，CUDA 版另需 CUDA 13 和 cuDNN 9 运行库。v2ProPlus 原始权重直读、参考库与表达控制使用当前 `main` 的构建。[版本说明](https://github.com/mrickjin4698-del/alice-native-tts/releases/tag/v0.1.0) · [Windows 运行依赖](docs/standalone.md)
+v0.1.0 提供当时的 v2Pro 直读、命令行管道、JSONL 和服务功能。解压后在 PowerShell 设置 `$Alice = './alice-tts.exe'`。运行需要 x64 VC++ 运行时，CUDA 版另需 CUDA 13 和 cuDNN 9 运行库。从当前 `main` 构建可使用本地训练页、v2ProPlus 原始权重直读、参考库、表达控制与 V5 卷积调优。Kokoro 需要另外启用 `kokoro` 功能。[版本说明](https://github.com/mrickjin4698-del/alice-native-tts/releases/tag/v0.1.0) · [Windows 运行依赖](docs/standalone.md)
 
 从源码构建需要稳定版 Rust 和 Windows MSVC 构建工具。
 
@@ -79,6 +79,22 @@ cargo build --locked --release --bin alice-tts --features raw-checkpoint,r1-cuda
 cargo build --locked --release --bin alice-tts --features raw-checkpoint,server,r2-trt-native-cuda-vits
 & $Alice serve ./voice-v2proplus.json --device tensor_rt_native
 ```
+
+## 本地音色训练
+
+用上面的 `main` 源码构建启动训练页。训练页需要 `server` 功能。请准备与模型家族匹配的 GPT-SoVITS 预训练权重、支持 CUDA 的 PyTorch 环境，以及可供 GPT-SoVITS 调用的 FFmpeg。把命令中的两个路径换成自己的 GPT-SoVITS 安装目录和训练输出目录。默认使用安装目录内的 `runtime/python.exe`，也可用 `--python` 指定训练环境。
+
+```powershell
+& $Alice train-ui --gpt-sovits-root 'D:\GPT-SoVITS' --training-root 'D:\Alice-Training'
+```
+
+在浏览器打开本机训练页。每个训练目录同时运行一个任务，关闭浏览器后可以回来查看进度、日志和权重路径。[打开训练页](http://127.0.0.1:8091)
+
+1. **音频切片**。输入录音路径开始切片，完成后点「标注切片」逐段试听。已有 WAV 可直接进入数据准备。
+2. **数据准备**。导入 UTF-8 `.list`，或按 `文件名|说话人|语言|转写文本` 每行填写一段 WAV。安装本地 faster-whisper 模型后也可自动生成转写。校对标注，选好 v2Pro 或 v2ProPlus 和 GPU 后提取训练特征。
+3. **模型训练**。在准备好的任务上点「配置模型训练」即可带入数据集。SoVITS 和 GPT 可以一起训练，也可分别运行。训练默认混合 FP16，原始权重推理默认 FP32。
+
+完成后，将任务 `weights` 目录中的 GPT `.ckpt` 和 SoVITS `.pth` 填入匹配家族的音色清单，配上参考音频、转写和共享前端资源，即可由 Rust 直接读取。端到端验证使用六段测试录音，v2Pro 和 v2ProPlus 各完成一轮双阶段训练，两组权重均已通过 Rust CUDA 合成 32 kHz 单声道音频。[本地训练指南](docs/local-training.md) · [原始权重清单示例](docs/standalone.md#v2pro-和-v2proplus-原始权重直读)
 
 ## 应用集成
 
@@ -152,9 +168,30 @@ with Client("http://127.0.0.1:8090") as client:
 
 ## 性能实测
 
-V5 Turbo 的 ORT CUDA 新增可选卷积配置。30 次交替复测的首包 P50 从 898 ms 降至 595 ms，整段 P50 从 1,899 ms 降至 1,449 ms。Kokoro CPU 的 FP32 线程调优将整段 P50 从 763 ms 降至 330 ms。[V5 卷积审计](docs/performance-v5-cuda-convolution.md) · [Kokoro CPU 实测](docs/kokoro.md#性能实测)
+### V5 Turbo 卷积策略对照
 
-### 当前 JSONL 热测
+在 Windows 11、RTX 5070 Ti 16 GB、ORT 1.30.0 上测试 V5 Turbo 的整段模式。两组使用相同的 ABI-2 包、参考音频和中文短句，种子 1234，采用 FP16 运行 4 个扩散步。每个 JSONL worker 预热 3 次，再逐对交替测量，每组 30 次。下表单位为毫秒，可听延迟和断流按 20 ms 播放预缓冲估算。
+
+| ORT CUDA 卷积策略 | 首包 P50 / P95 | 可听 P50 / P95 | 整段 P50 / P95 | 断流 P95 |
+| --- | ---: | ---: | ---: | ---: |
+| 默认穷举搜索 | 897.8 / 1,721.6 | 1,117.8 / 1,941.6 | 1,899.5 / 3,244.9 | 160.9 |
+| 特征提取与声码器固定算法 | 594.7 / 1,376.1 | 814.7 / 1,596.1 | 1,448.8 / 2,640.0 | 0.0 |
+
+可在启动 worker 前设置 `$env:ALICE_NATIVE_TTS_DIFFUSION_CUDA_CONV = 'decode_default'` 启用第二行配置。本轮首包 P50 下降 33.8%，整段 P50 下降 23.7%。三个音频样本的分块长度一致，波形相对 L2 差异为 3.77%–5.25%，听感差异尚待验证。[V5 卷积策略与音频对照](docs/performance-v5-cuda-convolution.md)
+
+### Kokoro v1.1 CPU 对照
+
+Windows 11、Core Ultra 9 285K、sherpa-onnx 2.0.3。固定音色 0、语速 1.0、每包 1 句，用中文短句「我知道了，接下来交给我。」预热 3 次，每组计时 30 次。两组 FP32 使用同一份权重。以下延迟单位为毫秒，可听延迟和断流按 20 ms 预缓冲估算。
+
+| CPU 配置 | 首包 P50 / P95 | 可听 P50 / P95 | 整段 P50 / P95 | 断流 P95 | 采样峰值内存（MiB） |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| FP32 · 2 线程 | 762.5 / 777.0 | 832.5 / 847.0 | 762.6 / 777.1 | 0.0 | 683 |
+| FP32 · 8 线程 | 329.7 / 364.0 | 399.7 / 434.0 | 329.9 / 364.2 | 0.0 | 684 |
+| INT8 · 8 线程 | 1,239.5 / 1,397.1 | 1,309.5 / 1,467.1 | 1,239.6 / 1,397.2 | 0.0 | 499 |
+
+FP32 从 2 线程调到 8 线程，整段 P50 下降 56.7%，RTF 中位数从 0.365 降至 0.158。默认使用最多 8 个可用逻辑处理器，可在清单中用 `threads` 覆盖。INT8 在这台机器上占用的内存更少，合成耗时更长。Whisper 复核两组 FP32 的音频时，普通话短句和英语长句均转写正确。普通话长句的 41 个字符有 14 处编辑，包含简繁字形差异。[Kokoro 测量方法与音频复核](docs/kokoro.md#性能实测)
+
+### R1 历史 JSONL 热测基线
 
 Windows 11、Core Ultra 9 285K、RTX 5070 Ti 16 GB、ONNX Runtime 1.30.0、CUDA 13 和 TensorRT 11.2.1。每组预热后用同一条中文短句测 30 次，种子为 1234。V5 同一模型的整段与首窗使用相同包和参考。延迟从请求发出计时，可听延迟和累计断流按 20 ms 预缓冲估算。RTF 为整段耗时除以生成的音频时长。[R1 测量方法、冷启动、取消与音质指标](docs/speech-runtime-r1-r2.md#r1-质量基线)
 
@@ -236,6 +273,7 @@ AnifLive-TTS v1.5.0 在 RTX 5070 Ti 上公布了以下 HTTP 长连接 PCM 数据
 | v2Pro / v2ProPlus 原始 checkpoint | Rust 使用共享前端资产，通过 ORT CPU 或 CUDA 执行。v2ProPlus 可用全阶段原生 TensorRT。 | 32 kHz，按语义 token 块交付 |
 | ABI-1 v2Pro ONNX 包 | Rust 与 ONNX Runtime，兼容模型包可选择 GPU 后端。 | 32 kHz，有匹配图时按 token 流式 |
 | ABI-2 v3 / v4 / V5 Turbo / V5 Dev 包 | Rust 调度 GPT、扩散和声码器。 | v3 为 24 kHz，其余为 48 kHz。V5 可选语义首窗。 |
+| Kokoro v1.1 中英双语 ONNX 包 | 可选 `kokoro` 功能通过 sherpa-onnx 在 CPU 运行，支持 FP32 和 INT8、预置音色。 | 24 kHz 单声道，按句组交付，支持 WAV、JSONL、HTTP 和 WebSocket。[配置与模型](docs/kokoro.md) |
 | 通过 Python 适配器加载的 GPT-SoVITS checkpoint | 本机 GPT-SoVITS 运行时。 | 依模型家族而定 |
 | Irodori-TTS v4.1 Small / Drama 3 Q2 | 分别使用本机 Irodori 运行时或 audio.cpp。 | Irodori 整句日语，Drama 3 流式 44.1 kHz PCM |
 

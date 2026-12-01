@@ -4,7 +4,7 @@
 
 **Local speech synthesis for the command line and your applications.**
 
-[Download](https://github.com/mrickjin4698-del/alice-native-tts/releases/tag/v0.1.0) · [Quick start](#quick-start) · [Integration](#integration) · [Benchmarks](#benchmarks) · [Project comparison](#project-comparison) · [简体中文](README.zh-CN.md)
+[Download](https://github.com/mrickjin4698-del/alice-native-tts/releases/tag/v0.1.0) · [Quick start](#quick-start) · [Local voice training](#local-voice-training) · [Integration](#integration) · [Benchmarks](#benchmarks) · [Project comparison](#project-comparison) · [简体中文](README.zh-CN.md)
 
 </div>
 
@@ -14,9 +14,7 @@ The native v2Pro and v2ProPlus paths read original GPT-SoVITS `.ckpt` and `.pth`
 
 Applications can use HTTP, incremental WebSocket, a persistent JSONL subprocess, or Rust PCM callbacks. Tagged reference selection, reference feature caching, and per-utterance delivery controls are available for supported voices. [Runtime API](docs/runtime-api.md) · [Speech direction](docs/speech-runtime-r1-r2.md#r2-表达控制) · [Reference library](docs/reference-intelligence.md)
 
-Local voice training from source includes audio slicing, offline transcription, dataset preparation, and v2Pro/v2ProPlus fine-tuning. [Local training guide](docs/local-training.md)
-
-The optional Kokoro backend adds on-device Chinese and English CPU synthesis with preset voices. [Kokoro setup](docs/kokoro.md)
+On `main`, you can fine-tune a v2Pro or v2ProPlus voice in the local training UI. For Mandarin, English, or mixed text with a preset voice, the optional Kokoro v1.1 backend runs on CPU and returns 24 kHz audio. [Local voice training](#local-voice-training) · [Kokoro setup and model download](docs/kokoro.md)
 
 ## Quick start
 
@@ -24,7 +22,7 @@ The optional Kokoro backend adds on-device Chinese and English CPU synthesis wit
 
 **Windows x64** · [CPU ZIP](https://github.com/mrickjin4698-del/alice-native-tts/releases/download/v0.1.0/alice-tts-v0.1.0-windows-x64-cpu.zip) · [CUDA 13 ZIP](https://github.com/mrickjin4698-del/alice-native-tts/releases/download/v0.1.0/alice-tts-v0.1.0-windows-x64-cuda13.zip) · [SHA256SUMS.txt](https://github.com/mrickjin4698-del/alice-native-tts/releases/download/v0.1.0/SHA256SUMS.txt)
 
-The v0.1.0 archives provide the v2Pro checkpoint path, CLI pipes, JSONL and the server from that release. Extract your archive and set `$Alice = './alice-tts.exe'` in PowerShell. Install the x64 VC++ runtime and, for the CUDA archive, CUDA 13 and cuDNN 9 runtime libraries. Build `main` for the current v2ProPlus loader, reference library, and expression controls. [Release notes](https://github.com/mrickjin4698-del/alice-native-tts/releases/tag/v0.1.0) · [Windows prerequisites](docs/standalone.md)
+The v0.1.0 archives provide the v2Pro checkpoint path, CLI pipes, JSONL and the server from that release. Extract your archive and set `$Alice = './alice-tts.exe'` in PowerShell. Install the x64 VC++ runtime and, for the CUDA archive, CUDA 13 and cuDNN 9 runtime libraries. Build `main` for the local training UI, optional Kokoro backend, V5 convolution preset, v2ProPlus loader, reference library, and expression controls. [Release notes](https://github.com/mrickjin4698-del/alice-native-tts/releases/tag/v0.1.0) · [Windows prerequisites](docs/standalone.md)
 
 For a source build, install stable Rust and the Windows MSVC build tools.
 
@@ -79,6 +77,22 @@ Configure `ALICE_TRT_HOME`, `ALICE_CUDA_HOME`, `ALICE_CUDA_NVCC_HOME`, `ORT_DYLI
 cargo build --locked --release --bin alice-tts --features raw-checkpoint,server,r2-trt-native-cuda-vits
 & $Alice serve ./voice-v2proplus.json --device tensor_rt_native
 ```
+
+## Local voice training
+
+Use the Windows source build above with the `server` feature. Point Alice to a GPT-SoVITS installation with matching v2Pro or v2ProPlus pretrained weights, CUDA-enabled PyTorch, and FFmpeg. By default, Alice uses `runtime/python.exe` in that installation. Pass `--python` to select another local interpreter.
+
+```powershell
+& $Alice train-ui --gpt-sovits-root 'D:\GPT-SoVITS' --training-root 'D:\Alice-Training'
+```
+
+Open the training page on the same machine. The task monitor shows progress, logs, and output paths. You can switch steps without losing the current form entries. [Open the training UI](http://127.0.0.1:8091/)
+
+1. **Slice audio (音频切片).** Enter a recording or folder path and start slicing. Click **标注切片** in the completed task to listen to individual clips. With existing WAV files, go straight to data preparation.
+2. **Prepare data (数据准备).** Import a UTF-8 GPT-SoVITS `.list` or enter one `filename|speaker|language|transcript` line per WAV. With the local faster-whisper model installed, you can also generate transcripts and correct them in the UI. Select the model family and GPU, then prepare the dataset.
+3. **Train the model (模型训练).** Click **配置模型训练** in the completed preparation task to select its dataset in the training form. Choose SoVITS, GPT, or both, then set epochs and batch sizes. Training defaults to mixed FP16 and also supports FP32.
+
+Each training job writes its checkpoints under `weights` in its own job directory. Set `gpt` to the trained `.ckpt` and `sovits` to the matching `.pth` in your voice manifest. Supply a reference WAV, its transcript, and the shared frontend assets. Rust reads the original checkpoints directly and defaults to FP32 inference. A six-clip smoke test completed both training stages for each family and produced 32 kHz audio through Rust CUDA. [Training guide](docs/local-training.md) · [Checkpoint manifest](docs/standalone.md#v2pro-和-v2proplus-原始权重直读)
 
 ## Integration
 
@@ -152,9 +166,30 @@ with Client("http://127.0.0.1:8090") as client:
 
 ## Benchmarks
 
-V5 Turbo ORT CUDA now has an opt-in convolution preset. In a 30-pair retest, first PCM improved from 898 to 595 ms and full synthesis from 1,899 to 1,449 ms at P50. Kokoro FP32 on CPU improved from 763 to 330 ms at P50 with thread tuning. [V5 convolution audit](docs/performance-v5-cuda-convolution.md) · [Kokoro CPU benchmark](docs/kokoro.md#性能实测)
+### V5 Turbo convolution settings on ORT CUDA
 
-### Current warmed JSONL baseline
+On Windows 11 with an RTX 5070 Ti and ONNX Runtime 1.30.0, both workers used the same V5 Turbo pack, reference WAV, Mandarin short text, and seed 1234. Full synthesis used four FP16 diffusion steps. After three warmups per worker, request order alternated across 30 pairs. Times are in milliseconds. Audible onset and playback gaps are estimates with 20 ms of prebuffering.
+
+| Convolution setting | First PCM P50 / P95 | Audible P50 / P95 | Total P50 / P95 | Playback gap P95 |
+| --- | ---: | ---: | ---: | ---: |
+| Default (exhaustive search) | 897.8 / 1,721.6 | 1,117.8 / 1,941.6 | 1,899.5 / 3,244.9 | 160.9 |
+| `decode_default` (feature extractor and vocoder) | 594.7 / 1,376.1 | 814.7 / 1,596.1 | 1,448.8 / 2,640.0 | 0.0 |
+
+To opt in, set `$env:ALICE_NATIVE_TTS_DIFFUSION_CUDA_CONV = 'decode_default'` in PowerShell before starting the CUDA worker. Median first PCM fell 33.8% and median total time fell 23.7%. Chunk lengths matched on all three quality prompts. Relative waveform L2 differences ranged from 3.77% to 5.25%. Listening quality still needs a human comparison. [V5 convolution audit](docs/performance-v5-cuda-convolution.md)
+
+### Kokoro v1.1 on CPU
+
+On a Core Ultra 9 285K running Windows 11, a sherpa-onnx 2.0.3 JSONL worker repeated the same Mandarin short text 30 times per configuration after three warmups. All runs used preset voice 0, speed 1.0, and one sentence per chunk. Times are in milliseconds. Audible onset and playback gaps use the same 20 ms prebuffer estimate.
+
+| CPU configuration | First PCM P50 / P95 | Audible P50 / P95 | Total P50 / P95 | Playback gap P95 | Sampled peak RSS (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| FP32, 2 threads | 762.5 / 777.0 | 832.5 / 847.0 | 762.6 / 777.1 | 0.0 | 683 |
+| FP32, 8 threads | 329.7 / 364.0 | 399.7 / 434.0 | 329.9 / 364.2 | 0.0 | 684 |
+| INT8, 8 threads | 1,239.5 / 1,397.1 | 1,309.5 / 1,467.1 | 1,239.6 / 1,397.2 | 0.0 | 499 |
+
+With the same FP32 weights, eight threads cut median total time by 56.7% and reduced median RTF from 0.365 to 0.158. The default uses up to eight available logical processors. Set `threads` in the Kokoro manifest to tune it for your CPU. INT8 used less memory and took longer to synthesize on this machine. Whisper transcribed both FP32 configurations’ short Mandarin and long English samples correctly. On the long Mandarin sample, Whisper counted 14 edits in 41 characters, including simplified/traditional character differences. [Kokoro measurements and audio checks](docs/kokoro.md#性能实测)
+
+### R1 warmed JSONL baseline
 
 Windows 11, Core Ultra 9 285K, RTX 5070 Ti 16 GB, ORT 1.30.0 with CUDA 13, and TensorRT 11.2.1. After warmup, each configuration processed the same short Mandarin request 30 times with seed 1234. Within a V5 model, the full and prefix modes used the same pack and reference. Latencies start at request submission. Audible onset and cumulative playback gaps use a 20 ms prebuffer. RTF is wall time divided by output audio duration. [R1 protocol, cold starts, cancellation, and quality metrics](docs/speech-runtime-r1-r2.md#r1-质量基线)
 
@@ -236,6 +271,7 @@ AnifLive-TTS v1.5.0 reports the following keep-alive HTTP PCM results on RTX 507
 | Original v2Pro / v2ProPlus checkpoints | Rust with shared frontend assets, ORT CPU or CUDA. Full-stage native TensorRT for v2ProPlus. | 32 kHz, semantic-token chunks |
 | ABI-1 v2Pro ONNX pack | Rust and ONNX Runtime, with optional GPU backends for compatible packs. | 32 kHz, token streaming with the matching graph |
 | ABI-2 v3 / v4 / V5 Turbo / V5 Dev packs | Rust schedules GPT, diffusion, and the vocoder. | 24 kHz for v3 and 48 kHz for the others. V5 supports optional prefix streaming. |
+| Kokoro v1.1 bilingual ONNX model | Optional `kokoro` feature with sherpa-onnx on CPU, FP32 or INT8 weights, and preset voices. | 24 kHz mono, delivered by sentence group through the CLI, JSONL, HTTP, and WebSocket. |
 | GPT-SoVITS checkpoints through the Python adapter | A local GPT-SoVITS installation. | Varies by model family |
 | Irodori-TTS v4.1 Small / Drama 3 Q2 | Local Irodori runtime or audio.cpp, respectively. | Japanese utterances for Irodori and streaming 44.1 kHz PCM for Drama 3 |
 
