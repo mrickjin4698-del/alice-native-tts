@@ -4,7 +4,7 @@
 
 **供命令行和应用集成的本地语音合成引擎**
 
-[下载](https://github.com/mrickjin4698-del/alice-native-tts/releases/tag/v0.1.0) · [快速开始](#快速开始) · [本地训练](#本地音色训练) · [应用集成](#应用集成) · [性能实测](#性能实测) · [其它项目](#其它项目) · [English](README.md)
+[下载 v0.2.0](https://github.com/mrickjin4698-del/alice-native-tts/releases/tag/v0.2.0) · [快速开始](#快速开始) · [本地训练](#本地音色训练) · [应用集成](#应用集成) · [性能实测](#性能实测) · [其它项目](#其它项目) · [English](README.md)
 
 </div>
 
@@ -14,25 +14,57 @@ Alice Native TTS 提供 Rust 语音推理库和独立的 `alice-tts` 命令行�
 
 应用可以通过 HTTP、增量 WebSocket、常驻 JSONL 子进程或 Rust PCM 回调接入。支持的音色还可以使用参考标签、参考特征缓存和逐句表达控制。[运行时 API](docs/runtime-api.md) · [逐句表达](docs/speech-runtime-r1-r2.md#r2-表达控制) · [参考库](docs/reference-intelligence.md)
 
-源码构建还可打开本地训练页，完成音频切片、离线转写、数据准备和 v2Pro/v2ProPlus 微调。[本地训练指南](docs/local-training.md)
-
-可选 Kokoro 后端提供普通话、英语和中英混读的本地 CPU 合成。[Kokoro 配置](docs/kokoro.md)
+v0.2.0 的两个 Windows 包均内置本地训练页，可完成 v2Pro 和 v2ProPlus 的数据准备与微调。也可用 Kokoro 预置音色合成普通话、英语和中英混读语音。[本地音色训练](#本地音色训练) · [使用 Kokoro 合成语音](#使用-kokoro-合成语音)
 
 ## 快速开始
 
 ### 安装
 
-**Windows x64** · [CPU ZIP](https://github.com/mrickjin4698-del/alice-native-tts/releases/download/v0.1.0/alice-tts-v0.1.0-windows-x64-cpu.zip) · [CUDA 13 ZIP](https://github.com/mrickjin4698-del/alice-native-tts/releases/download/v0.1.0/alice-tts-v0.1.0-windows-x64-cuda13.zip) · [SHA256SUMS.txt](https://github.com/mrickjin4698-del/alice-native-tts/releases/download/v0.1.0/SHA256SUMS.txt)
+**Windows x64 · v0.2.0** · [CPU ZIP](https://github.com/mrickjin4698-del/alice-native-tts/releases/download/v0.2.0/alice-tts-v0.2.0-windows-x64-cpu.zip) · [CUDA 13 ZIP](https://github.com/mrickjin4698-del/alice-native-tts/releases/download/v0.2.0/alice-tts-v0.2.0-windows-x64-cuda13.zip) · [SHA256SUMS.txt](https://github.com/mrickjin4698-del/alice-native-tts/releases/download/v0.2.0/SHA256SUMS.txt)
 
-v0.1.0 提供当时的 v2Pro 直读、命令行管道、JSONL 和服务功能。解压后在 PowerShell 设置 `$Alice = './alice-tts.exe'`。运行需要 x64 VC++ 运行时，CUDA 版另需 CUDA 13 和 cuDNN 9 运行库。从当前 `main` 构建可使用本地训练页、v2ProPlus 原始权重直读、参考库、表达控制与 V5 卷积调优。Kokoro 需要另外启用 `kokoro` 功能。[版本说明](https://github.com/mrickjin4698-del/alice-native-tts/releases/tag/v0.1.0) · [Windows 运行依赖](docs/standalone.md)
+在 CPU 上推理请选择 CPU 版。使用兼容的 NVIDIA 显卡进行 GPU 推理时，选择 CUDA 13 版，安装对应驱动，并将 CUDA 13 和 cuDNN 9 运行库加入 `PATH`。两版都需要 x64 Visual C++ 运行库。[v0.2.0 发布说明](https://github.com/mrickjin4698-del/alice-native-tts/releases/tag/v0.2.0)
 
-从源码构建需要稳定版 Rust 和 Windows MSVC 构建工具。
+下载后，可用 `Get-FileHash -Algorithm SHA256` 将 ZIP 的哈希与 `SHA256SUMS.txt` 中同名文件对照。解压整个 ZIP，让 EXE 和 DLL 保持在同一目录。在该目录打开 PowerShell，运行以下命令应显示 `alice-tts 0.2.0`。
+
+```powershell
+$Alice = '.\alice-tts.exe'
+& $Alice --version
+```
+
+<details>
+<summary>从源码构建</summary>
+
+源码构建需要稳定版 Rust 和 Windows MSVC 构建工具。下面的命令启用原始权重直读、训练页和打包工具。如需在源码构建中加入 Kokoro，请按指南配置 sherpa-onnx 并启用 `kokoro` 功能。[Kokoro 源码构建](docs/kokoro.md#windows-构建)
 
 ```powershell
 git clone https://github.com/mrickjin4698-del/alice-native-tts.git
 cd alice-native-tts
 cargo build --locked --release --bin alice-tts --features raw-checkpoint,server,pack-tools
 $Alice = './target/release/alice-tts.exe'
+```
+
+</details>
+
+### 使用 Kokoro 合成语音
+
+CPU 和 CUDA 13 两版都在 CPU 上运行 Kokoro。另行下载 sherpa-onnx 的中英双语 FP32 模型包，将其完整解压到程序旁，使 `kokoro-multi-lang-v1_1/model.onnx`、音色和词典文件保持原目录结构。[下载 Kokoro v1.1 FP32 模型包](https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-multi-lang-v1_1.tar.bz2)
+
+在 `alice-tts.exe` 所在目录新建 `kokoro.json`，填入以下内容。`model_dir` 相对于该 JSON，`speaker` 为预置音色编号。
+
+```json
+{
+  "schema_version": 1,
+  "family": "kokoro",
+  "model_dir": "./kokoro-multi-lang-v1_1",
+  "model_file": "model.onnx",
+  "speaker": 0
+}
+```
+
+在同一目录运行以下命令，即可得到 24 kHz 单声道文件 `kokoro.wav`。[音色、线程与 INT8 配置](docs/kokoro.md)
+
+```powershell
+.\alice-tts.exe synthesize .\kokoro.json --text '你好，this is Alice.' --output .\kokoro.wav
 ```
 
 ### 合成 WAV
@@ -57,7 +89,7 @@ $Alice = './target/release/alice-tts.exe'
 & $Alice synthesize ./voice.json --text 'Hello from Alice.' --output ./speech.wav
 ```
 
-在 `main` 使用 v2ProPlus 时，将 `family` 设置为 `v2ProPlus`，并让 `sovits` 指向相应权重。命令也接受含有 `pack.json` 的兼容模型包目录。[ABI-1 打包](docs/standalone.md#原生-abi-1-打包) · [ABI-2 导出](docs/native-diffusion.md)
+使用 v2ProPlus 时，将 `family` 设置为 `v2ProPlus`，并让 `sovits` 指向相应权重。命令也接受含有 `pack.json` 的兼容模型包目录。[ABI-1 打包](docs/standalone.md#原生-abi-1-打包) · [ABI-2 导出](docs/native-diffusion.md)
 
 <details>
 <summary>Windows x64 的 CUDA 构建</summary>
@@ -71,7 +103,7 @@ cargo build --locked --release --bin alice-tts --features raw-checkpoint,r1-cuda
 
 </details>
 
-### Windows x64 原生 TensorRT 11
+### Windows x64 原生 TensorRT 11 源码构建
 
 构建前设置 `ALICE_TRT_HOME`、`ALICE_CUDA_HOME`、`ALICE_CUDA_NVCC_HOME`、`ORT_DYLIB_PATH` 及运行库路径。对 v2ProPlus，`tensor_rt_native` 从原始文件绑定权重，在内存中构建引擎。V5 使用指南中配套的 ABI-2 包和引擎文件。[SDK 与 DLL 配置](docs/native-v2proplus-tensorrt.md#构建和启动) · [ABI-2 TensorRT 引擎](docs/performance-native-diffusion-tensorrt.md)
 
@@ -82,13 +114,13 @@ cargo build --locked --release --bin alice-tts --features raw-checkpoint,server,
 
 ## 本地音色训练
 
-用上面的 `main` 源码构建启动训练页。训练页需要 `server` 功能。请准备与模型家族匹配的 GPT-SoVITS 预训练权重、支持 CUDA 的 PyTorch 环境，以及可供 GPT-SoVITS 调用的 FFmpeg。把命令中的两个路径换成自己的 GPT-SoVITS 安装目录和训练输出目录。默认使用安装目录内的 `runtime/python.exe`，也可用 `--python` 指定训练环境。
+在任一 v0.2.0 解压目录打开 PowerShell。训练使用本机 GPT-SoVITS 安装中的预训练权重、支持 CUDA 的 PyTorch 环境和 FFmpeg。把下面两个路径分别换成 GPT-SoVITS 安装目录和可写的训练输出目录。默认使用安装目录内的 `runtime/python.exe`，也可用 `--python` 指定解释器。
 
 ```powershell
-& $Alice train-ui --gpt-sovits-root 'D:\GPT-SoVITS' --training-root 'D:\Alice-Training'
+.\alice-tts.exe train-ui --gpt-sovits-root 'D:\GPT-SoVITS' --training-root 'D:\Alice-Training'
 ```
 
-在浏览器打开本机训练页。每个训练目录同时运行一个任务，关闭浏览器后可以回来查看进度、日志和权重路径。[打开训练页](http://127.0.0.1:8091)
+在同一台机器的浏览器打开程序打印的地址，默认为 `http://127.0.0.1:8091`。每个训练目录同时运行一个任务，关闭浏览器后可以回来查看进度、日志和权重路径。[打开训练页](http://127.0.0.1:8091)
 
 1. **音频切片**。输入录音路径开始切片，完成后点「标注切片」逐段试听。已有 WAV 可直接进入数据准备。
 2. **数据准备**。导入 UTF-8 `.list`，或按 `文件名|说话人|语言|转写文本` 每行填写一段 WAV。安装本地 faster-whisper 模型后也可自动生成转写。校对标注，选好 v2Pro 或 v2ProPlus 和 GPU 后提取训练特征。
@@ -116,7 +148,7 @@ PowerShell 7.4 及以上的原生命令管道保留二进制字节。以下示�
 
 ### 启动 HTTP 服务
 
-下面的 HTTP、增量 WebSocket 和 `delivery` 示例使用 `main` 的构建。v0.1.0 可以通过 `POST /v1/tts` 发送 `{"text":"Hello from Alice."}` 生成 WAV。
+两个 v0.2.0 Windows 包均支持以下 HTTP、增量 WebSocket 和 `delivery` 示例。
 
 在一个终端启动服务。本地网页可试听合成结果并下载 WAV。[打开本地界面](http://127.0.0.1:8090/)
 

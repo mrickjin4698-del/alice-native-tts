@@ -4,7 +4,7 @@
 
 **Local speech synthesis for the command line and your applications.**
 
-[Download](https://github.com/mrickjin4698-del/alice-native-tts/releases/tag/v0.1.0) · [Quick start](#quick-start) · [Local voice training](#local-voice-training) · [Integration](#integration) · [Benchmarks](#benchmarks) · [Project comparison](#project-comparison) · [简体中文](README.zh-CN.md)
+[Download v0.2.0](https://github.com/mrickjin4698-del/alice-native-tts/releases/tag/v0.2.0) · [Quick start](#quick-start) · [Local voice training](#local-voice-training) · [Integration](#integration) · [Benchmarks](#benchmarks) · [Project comparison](#project-comparison) · [简体中文](README.zh-CN.md)
 
 </div>
 
@@ -14,17 +14,27 @@ The native v2Pro and v2ProPlus paths read original GPT-SoVITS `.ckpt` and `.pth`
 
 Applications can use HTTP, incremental WebSocket, a persistent JSONL subprocess, or Rust PCM callbacks. Tagged reference selection, reference feature caching, and per-utterance delivery controls are available for supported voices. [Runtime API](docs/runtime-api.md) · [Speech direction](docs/speech-runtime-r1-r2.md#r2-表达控制) · [Reference library](docs/reference-intelligence.md)
 
-On `main`, you can fine-tune a v2Pro or v2ProPlus voice in the local training UI. For Mandarin, English, or mixed text with a preset voice, the optional Kokoro v1.1 backend runs on CPU and returns 24 kHz audio. [Local voice training](#local-voice-training) · [Kokoro setup and model download](docs/kokoro.md)
+Both Windows v0.2.0 editions include the local training UI for v2Pro and v2ProPlus. They also include Kokoro v1.1 for Mandarin, English and mixed-language speech with preset voices. [Local voice training](#local-voice-training) · [Kokoro quick start](#kokoro-v11)
 
 ## Quick start
 
 ### Install
 
-**Windows x64** · [CPU ZIP](https://github.com/mrickjin4698-del/alice-native-tts/releases/download/v0.1.0/alice-tts-v0.1.0-windows-x64-cpu.zip) · [CUDA 13 ZIP](https://github.com/mrickjin4698-del/alice-native-tts/releases/download/v0.1.0/alice-tts-v0.1.0-windows-x64-cuda13.zip) · [SHA256SUMS.txt](https://github.com/mrickjin4698-del/alice-native-tts/releases/download/v0.1.0/SHA256SUMS.txt)
+**Windows x64 · v0.2.0** · [CPU ZIP](https://github.com/mrickjin4698-del/alice-native-tts/releases/download/v0.2.0/alice-tts-v0.2.0-windows-x64-cpu.zip) · [CUDA 13 ZIP](https://github.com/mrickjin4698-del/alice-native-tts/releases/download/v0.2.0/alice-tts-v0.2.0-windows-x64-cuda13.zip) · [SHA256SUMS.txt](https://github.com/mrickjin4698-del/alice-native-tts/releases/download/v0.2.0/SHA256SUMS.txt)
 
-The v0.1.0 archives provide the v2Pro checkpoint path, CLI pipes, JSONL and the server from that release. Extract your archive and set `$Alice = './alice-tts.exe'` in PowerShell. Install the x64 VC++ runtime and, for the CUDA archive, CUDA 13 and cuDNN 9 runtime libraries. Build `main` for the local training UI, optional Kokoro backend, V5 convolution preset, v2ProPlus loader, reference library, and expression controls. [Release notes](https://github.com/mrickjin4698-del/alice-native-tts/releases/tag/v0.1.0) · [Windows prerequisites](docs/standalone.md)
+Choose the CPU ZIP for CPU inference or the CUDA 13 ZIP for inference on a compatible NVIDIA GPU. Both require the x64 Visual C++ runtime. GPU inference also requires a compatible NVIDIA driver and the CUDA 13 and cuDNN 9 runtime DLLs on `PATH`. [Release notes](https://github.com/mrickjin4698-del/alice-native-tts/releases/tag/v0.2.0) · [Windows prerequisites](docs/standalone.md)
 
-For a source build, install stable Rust and the Windows MSVC build tools.
+Compare the downloaded ZIP’s SHA256 with its entry in `SHA256SUMS.txt`. Extract the entire ZIP, keep the DLLs beside `alice-tts.exe`, and open PowerShell in that directory. The version command should print `alice-tts 0.2.0`.
+
+```powershell
+$Alice = '.\alice-tts.exe'
+& $Alice --version
+```
+
+<details>
+<summary>Build from source on Windows</summary>
+
+Install stable Rust and the Windows MSVC build tools. This command builds the checkpoint CLI, server and training UI. For a build with Kokoro, follow the sherpa-onnx library setup and add the `kokoro` feature. [Kokoro build instructions](docs/kokoro.md)
 
 ```powershell
 git clone https://github.com/mrickjin4698-del/alice-native-tts.git
@@ -32,6 +42,30 @@ cd alice-native-tts
 cargo build --locked --release --bin alice-tts --features raw-checkpoint,server,pack-tools
 $Alice = './target/release/alice-tts.exe'
 ```
+
+</details>
+
+### Kokoro v1.1
+
+Download the bilingual FP32 model bundle separately and extract the entire `kokoro-multi-lang-v1_1` directory beside `alice-tts.exe`. Keep its voice and language files together. [Download the Kokoro v1.1 model](https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-multi-lang-v1_1.tar.bz2)
+
+Save this as `kokoro.json` in the same directory as the executable. `model_dir` is relative to the JSON file, and `speaker` selects a preset voice.
+
+```json
+{
+  "schema_version": 1,
+  "family": "kokoro",
+  "model_dir": "./kokoro-multi-lang-v1_1",
+  "model_file": "model.onnx",
+  "speaker": 0
+}
+```
+
+```powershell
+.\alice-tts.exe synthesize .\kokoro.json --text '你好，this is Alice.' --output .\kokoro.wav
+```
+
+Play `kokoro.wav` to hear the result. Both Windows editions run Kokoro on CPU and write 24 kHz mono audio. [Voice and thread settings](docs/kokoro.md)
 
 ### Synthesize a WAV
 
@@ -55,7 +89,7 @@ Create `voice.json` and replace the paths and transcript with your own model fil
 & $Alice synthesize ./voice.json --text 'Hello from Alice.' --output ./speech.wav
 ```
 
-For v2ProPlus on `main`, set `family` to `v2ProPlus` and point `sovits` to the matching v2ProPlus weights. A compatible directory containing `pack.json` can also be passed as the model argument. [ABI-1 packing](docs/standalone.md#原生-abi-1-打包) · [ABI-2 export](docs/native-diffusion.md)
+For v2ProPlus, set `family` to `v2ProPlus` and point `sovits` to the matching v2ProPlus weights. A compatible directory containing `pack.json` can also be passed as the model argument. [ABI-1 packing](docs/standalone.md#原生-abi-1-打包) · [ABI-2 export](docs/native-diffusion.md)
 
 <details>
 <summary>CUDA build on Windows x64</summary>
@@ -80,13 +114,13 @@ cargo build --locked --release --bin alice-tts --features raw-checkpoint,server,
 
 ## Local voice training
 
-Use the Windows source build above with the `server` feature. Point Alice to a GPT-SoVITS installation with matching v2Pro or v2ProPlus pretrained weights, CUDA-enabled PyTorch, and FFmpeg. By default, Alice uses `runtime/python.exe` in that installation. Pass `--python` to select another local interpreter.
+Open PowerShell in the directory containing the extracted `alice-tts.exe`. Both ZIPs include `train-ui`. Training uses a local GPT-SoVITS installation with the matching v2Pro or v2ProPlus pretrained weights, CUDA-enabled PyTorch, and FFmpeg. Replace the two paths below with the GPT-SoVITS installation and a writable training output directory. Alice uses `runtime/python.exe` in the installation by default. Pass `--python` to select another local training interpreter.
 
 ```powershell
-& $Alice train-ui --gpt-sovits-root 'D:\GPT-SoVITS' --training-root 'D:\Alice-Training'
+.\alice-tts.exe train-ui --gpt-sovits-root 'D:\GPT-SoVITS' --training-root 'D:\Alice-Training'
 ```
 
-Open the training page on the same machine. The task monitor shows progress, logs, and output paths. You can switch steps without losing the current form entries. [Open the training UI](http://127.0.0.1:8091/)
+Keep the process running and open the local address printed in PowerShell. The default port is 8091. The task monitor shows progress, logs and output paths. You can switch steps without losing the current form entries. [Open the training UI](http://127.0.0.1:8091/)
 
 1. **Slice audio (音频切片).** Enter a recording or folder path and start slicing. Click **标注切片** in the completed task to listen to individual clips. With existing WAV files, go straight to data preparation.
 2. **Prepare data (数据准备).** Import a UTF-8 GPT-SoVITS `.list` or enter one `filename|speaker|language|transcript` line per WAV. With the local faster-whisper model installed, you can also generate transcripts and correct them in the UI. Select the model family and GPU, then prepare the dataset.
@@ -114,7 +148,7 @@ PowerShell 7.4 and later preserve binary data in native pipelines. The example u
 
 ### Serve speech over HTTP
 
-The HTTP, incremental WebSocket, and `delivery` examples below use the build from `main`. The v0.1.0 server accepts `POST /v1/tts` with `{"text":"Hello from Alice."}`.
+Both v0.2.0 Windows packages include the HTTP and incremental WebSocket server. Supported voices also accept per-request `delivery` controls.
 
 Start the service in one terminal. Its loopback web UI can play audio and download WAV. [Open the local UI](http://127.0.0.1:8090/)
 
